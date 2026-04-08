@@ -9,7 +9,7 @@ from urllib.parse import quote_plus
 
 class Exporter:
 
-    def __init__(self, export_dir="exports"):
+    def __init__(self):
         self.logger = Logger("Exporter")
         password = quote_plus(config.DB_PASS)
 
@@ -17,21 +17,12 @@ class Exporter:
             f"postgresql://{config.DB_USER}:{password}"
             f"@{config.DB_HOST}:{config.DB_PORT}/{config.DB_NAME}"
         )
-
-        self.export_dir = export_dir
+        
+        self.export_dir = config.DATA_EXPORT_PATH
+        # extrat folder name
+        self.export_dir = os.path.dirname(self.export_dir)
         os.makedirs(self.export_dir, exist_ok=True)
 
-    # -------------------------------------------------
-    def export_stocks(self):
-        df = pd.read_sql("SELECT * FROM stocks ORDER BY symbol;", self.engine)
-        df.to_csv(f"{self.export_dir}/stocks.csv", index=False)
-        self.logger.success(f"Stocks exported ({len(df)})")
-
-    # -------------------------------------------------
-    def export_features(self):
-        df = pd.read_sql("SELECT * FROM features", self.engine)
-        df.to_csv(f"{self.export_dir}/features.csv", index=False)
-        self.logger.success("Features exported")
 
     # -------------------------------------------------
     def export_data_sheet(self, chunk_size=50000):
@@ -74,11 +65,4 @@ class Exporter:
             first = False
 
             self.logger.info(f"Chunk → {len(chunk)} rows")
-
         self.logger.success(f"Data sheet ready ({total} rows)")
-
-    # -------------------------------------------------
-    def export_all(self):
-        self.export_stocks()
-        self.export_features()
-        self.export_data_sheet()

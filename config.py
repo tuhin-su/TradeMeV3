@@ -47,16 +47,13 @@ class Config:
     # APP CONFIG
     # -----------------------------
     STOCK_FILE = os.getenv("STOCK_FILE")
-    BACKFILL_DAYS = int(os.getenv("BACKFILL_DAYS", 1))
     BACKFILL_YEARS = int(os.getenv("BACKFILL_YEARS", 25))
-
     LOG_SAVE = _bool(os.getenv("LOG_SAVE", False))
     LOG_LEVEL = int(os.getenv("LOG_LEVEL", 3))
-
     AI_DEVICE = os.getenv("AI_DEVICE", "cpu")
     AI_TREE_METHOD = os.getenv("AI_TREE_METHOD", "hist")
-
     LIVE_TRADE = _bool(os.getenv("LIVE_TRADE", False))
+    DATA_EXPORT_PATH = str(os.getenv("DATA_EXPORT", './exports/data_sheet.csv'))
 
     # -----------------------------
     # SCHEDULE
@@ -74,7 +71,19 @@ class Config:
     RISK_RECOVERY_MODE = _bool(os.getenv("RISK_RECOVERY_MODE", True))
     RISK_RECOVERY_FACTOR = float(os.getenv("RISK_RECOVERY_FACTOR", 0.5))
 
-    INITIAL_BALANCE = 
+    # USE IN MODELTRANING AND PREDICTION
+    # -----------------------------
+    INITIAL_BALANCE = float(os.getenv("INITIAL_BALANCE", 100000))
+    MAX_POSITIONS = int(os.getenv("MAX_POSITIONS", 5)) # simultaneous open positions
+    POSITION_PCT        = float(os.getenv("POSITION_PCT", 0.18))       # 18% per position (up to 5 = 90% deployed)
+    KELLY_FRACTION      = float(os.getenv("KELLY_FRACTION", 0.25))       # fractional Kelly to cap bet size
+    SLIPPAGE            = float(os.getenv("SLIPPAGE", 0.0003))
+    BROKERAGE           = float(os.getenv("BROKERAGE", 0.0002))
+    STOP_LOSS           = float(os.getenv("STOP_LOSS", -0.03))      # -3%
+    TAKE_PROFIT         = float(os.getenv("TAKE_PROFIT", +0.08))      # +8%  → R:R = 2.67
+    CONFIDENCE_GATE     = float(os.getenv("CONFIDENCE_GATE", 0.8))       # only trade if max_prob > this
+    PRED_RETURN_GATE:  float = float(os.getenv("PRED_RETURN_GATE", 0.015)) # min predicted return to enter trade
+    HOLD_BARS           = float(os.getenv("HOLD_BARS", 5))          # max bars to hold position
 
 # ✅ Global config instance (use everywhere)
 config = Config()

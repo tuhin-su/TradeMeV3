@@ -214,3 +214,7 @@ cache/
 csv/
 exports/
 features/
+
+*.csv
+*.txt
+*.png
