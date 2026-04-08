@@ -1,0 +1,37 @@
+[
+    {
+        "token": "2885",
+        "symbol": "RELIANCE-EQ",
+        "name": "RELIANCE",
+        "exch_seg": "NSE",
+        "tick_size": "0.05"
+    },
+    {
+        "token": "1333",
+        "symbol": "HDFCBANK-EQ",
+        "name": "HDFCBANK",
+        "exch_seg": "NSE",
+        "tick_size": "0.05"
+    },
+    {
+        "token": "4963",
+        "symbol": "ICICIBANK-EQ",
+        "name": "ICICIBANK",
+        "exch_seg": "NSE",
+        "tick_size": "0.05"
+    },
+    {
+        "token": "11536",
+        "symbol": "TCS-EQ",
+        "name": "TCS",
+        "exch_seg": "NSE",
+        "tick_size": "0.05"
+    },
+    {
+        "token": "1594",
+        "symbol": "INFY-EQ",
+        "name": "INFY",
+        "exch_seg": "NSE",
+        "tick_size": "0.05"
+    }
+]
