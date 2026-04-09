@@ -1,0 +1,490 @@
+"""
+NSELiveFeed.py
+==============
+Live NSE market data feed that pulls real quotes from Yahoo Finance (yfinance)
+and builds the full indicator bar expected by the Engine.
+
+Two modes
+---------
+  LIVE   – polls Yahoo Finance for latest OHLCV + computes all indicators
+  REPLAY – streams historical bars from data_sheet.csv at configurable speed
+           (used for backtesting the full executor pipeline end-to-end)
+
+Bar schema produced (matches Engine's BASE_FEATURES)
+------------------------------------------------------
+  symbol, datetime, open, high, low, close, volume
+  + all 41 base features pre-computed from OHLCV history
+  + nifty_return, nifty_trend (from ^NSEI)
+
+Indicator computation (self-contained, no TA-Lib dependency)
+-------------------------------------------------------------
+  RSI-14, MACD (12/26/9), Bollinger Bands (20,2), ATR-14
+  MA 5/10/20/50, VWAP, ADX-14, Momentum 3/5/10
+  Volume ratio, Volume spike, Volatility 5/10/20
+  Multi-timeframe stubs (rsi_15m, rsi_1h = rsi of 15/60-bar windows)
+"""
+
+from __future__ import annotations
+
+from utils.logger import Logger
+import time
+import warnings
+from datetime import datetime, timezone, timedelta
+from typing import Dict, List, Optional, Iterator
+
+import numpy as np
+import pandas as pd
+
+warnings.filterwarnings("ignore")
+logger = Logger("NSELiveFeed")
+
+# Yahoo Finance tickers for NSE symbols
+YF_SUFFIX = ".NS"
+NIFTY_TICKER = "^NSEI"
+
+# NSE symbol → Yahoo Finance ticker
+NSE_TO_YF: Dict[str, str] = {
+    "HDFCBANK": "HDFCBANK.NS",
+    "ICICIBANK": "ICICIBANK.NS",
+    "INFY":      "INFY.NS",
+    "RELIANCE":  "RELIANCE.NS",
+    "TCS":       "TCS.NS",
+}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Indicator library  (pure numpy/pandas – no TA-Lib)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
+    delta = close.diff()
+    gain  = delta.clip(lower=0)
+    loss  = (-delta).clip(lower=0)
+    avg_g = gain.ewm(com=period - 1, min_periods=period).mean()
+    avg_l = loss.ewm(com=period - 1, min_periods=period).mean()
+    rs    = avg_g / avg_l.replace(0, 1e-9)
+    return 100 - (100 / (1 + rs))
+
+
+def _macd(close: pd.Series, fast=12, slow=26, signal=9):
+    ema_f  = close.ewm(span=fast,   adjust=False).mean()
+    ema_s  = close.ewm(span=slow,   adjust=False).mean()
+    macd   = ema_f - ema_s
+    sig    = macd.ewm(span=signal,  adjust=False).mean()
+    return macd, sig
+
+
+def _atr(high: pd.Series, low: pd.Series, close: pd.Series, period=14) -> pd.Series:
+    tr = pd.concat([
+        high - low,
+        (high - close.shift()).abs(),
+        (low  - close.shift()).abs(),
+    ], axis=1).max(axis=1)
+    return tr.ewm(com=period - 1, min_periods=period).mean()
+
+
+def _adx(high: pd.Series, low: pd.Series, close: pd.Series, period=14) -> pd.Series:
+    up   = high.diff()
+    down = -low.diff()
+    pdm  = up.where((up > down) & (up > 0), 0.0)
+    ndm  = down.where((down > up) & (down > 0), 0.0)
+    atr_ = _atr(high, low, close, period)
+    pdi  = 100 * pdm.ewm(com=period-1, min_periods=period).mean() / atr_.replace(0,1e-9)
+    ndi  = 100 * ndm.ewm(com=period-1, min_periods=period).mean() / atr_.replace(0,1e-9)
+    dx   = (100 * (pdi - ndi).abs() / (pdi + ndi).replace(0,1e-9))
+    return dx.ewm(com=period-1, min_periods=period).mean()
+
+
+def _bollinger(close: pd.Series, period=20, std_dev=2):
+    ma  = close.rolling(period, min_periods=1).mean()
+    std = close.rolling(period, min_periods=1).std().fillna(0)
+    upper = ma + std_dev * std
+    lower = ma - std_dev * std
+    width = (upper - lower) / ma.replace(0, 1e-9)
+    return upper, lower, width
+
+
+def _vwap(high, low, close, volume) -> pd.Series:
+    typical = (high + low + close) / 3
+    cum_tv  = (typical * volume).cumsum()
+    cum_v   = volume.cumsum().replace(0, 1e-9)
+    return cum_tv / cum_v
+
+
+def _build_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Compute all BASE_FEATURES + EXTRA_FEATURES from raw OHLCV.
+    df must have columns: open, high, low, close, volume (lowercase).
+    Returns df with all indicator columns appended.
+    """
+    c, h, l, o, v = df["close"], df["high"], df["low"], df["open"], df["volume"]
+
+    # ── Returns ──────────────────────────────────────────────────────────────
+    df["return"]     = c.pct_change().fillna(0)
+    df["log_return"] = np.log(c / c.shift(1)).fillna(0)
+
+    # ── Moving averages ───────────────────────────────────────────────────────
+    for p in [5, 10, 20, 50]:
+        ma = c.rolling(p, min_periods=1).mean()
+        df[f"close_ma_{p}_ratio"] = (c / ma.replace(0, 1e-9)).fillna(1.0)
+    df["ma_ratio"] = (
+        c.rolling(5,  min_periods=1).mean() /
+        c.rolling(20, min_periods=1).mean().replace(0, 1e-9)
+    ).fillna(1.0)
+
+    # ── Momentum ──────────────────────────────────────────────────────────────
+    for p in [3, 5, 10]:
+        df[f"momentum_pct_{p}"] = (c / c.shift(p).replace(0, 1e-9) - 1).fillna(0)
+
+    # ── Volatility (rolling std of log returns) ───────────────────────────────
+    for p in [5, 10, 20]:
+        df[f"volatility_{p}"] = (
+            df["log_return"].rolling(p, min_periods=2).std().fillna(0)
+        )
+
+    # ── RSI ───────────────────────────────────────────────────────────────────
+    df["rsi"]    = _rsi(c, 14).fillna(50)
+    df["rsi_15m"] = _rsi(c, 15).fillna(50)   # proxy: 15-bar RSI
+    df["rsi_1h"]  = _rsi(c, 60).fillna(50)   # proxy: 60-bar RSI
+
+    # ── MACD ──────────────────────────────────────────────────────────────────
+    macd_val, macd_sig       = _macd(c)
+    df["macd_pct"]           = (macd_val / c.replace(0,1e-9)).fillna(0)
+    df["macd_signal_pct"]    = (macd_sig  / c.replace(0,1e-9)).fillna(0)
+    # 15m / 1h proxies (shorter / longer windows)
+    m15, s15                 = _macd(c, 6, 13, 5)
+    df["macd_pct_15m"]       = (m15 / c.replace(0,1e-9)).fillna(0)
+    m1h, s1h                 = _macd(c, 20, 50, 10)
+    df["macd_pct_1h"]        = (m1h / c.replace(0,1e-9)).fillna(0)
+
+    # ── ATR ───────────────────────────────────────────────────────────────────
+    df["atr_14"] = _atr(h, l, c, 14).fillna(0)
+
+    # ── Bollinger Bands ───────────────────────────────────────────────────────
+    _, _, bb_w               = _bollinger(c)
+    df["bb_width_pct"]       = bb_w.fillna(0)
+
+    # ── ADX / trend strength ──────────────────────────────────────────────────
+    df["adx"]            = _adx(h, l, c, 14).fillna(20)
+    df["trend_strength"] = df["adx"] / 100.0
+
+    # ── VWAP ──────────────────────────────────────────────────────────────────
+    df["vwap"]          = _vwap(h, l, c, v)
+    df["price_vs_vwap"] = (c / df["vwap"].replace(0,1e-9)).fillna(1.0)
+
+    # ── Volume features ───────────────────────────────────────────────────────
+    vol_ma20        = v.rolling(20, min_periods=1).mean().replace(0,1e-9)
+    df["vol_ratio"] = (v / vol_ma20).fillna(1.0)
+    df["volume_spike"] = df["vol_ratio"]
+
+    # ── Candle features ───────────────────────────────────────────────────────
+    rng              = (h - l).replace(0, 1e-9)
+    df["close_to_high"] = ((h - c) / rng).fillna(0)
+    df["close_to_low"]  = ((c - l) / rng).fillna(0)
+    df["body_pct"]      = ((c - o).abs() / rng).fillna(0)
+    df["range_pct"]     = (rng / c.replace(0,1e-9)).fillna(0)
+
+    # ── Gap ──────────────────────────────────────────────────────────────────
+    prev_close     = c.shift(1).fillna(c)
+    df["gap"]      = (o - prev_close).fillna(0)
+    df["gap_pct"]  = (df["gap"] / prev_close.replace(0,1e-9)).fillna(0)
+
+    # ── Trend flags ───────────────────────────────────────────────────────────
+    sma20         = c.rolling(20, min_periods=1).mean()
+    df["trend"]   = (c > sma20).astype(int)
+    df["trend_15m"] = (c > c.rolling(15, min_periods=1).mean()).astype(int)
+    df["trend_1h"]  = (c > c.rolling(60, min_periods=1).mean()).astype(int)
+
+    # ── Time features ─────────────────────────────────────────────────────────
+    if "datetime" in df.columns:
+        dt = pd.to_datetime(df["datetime"], utc=True)
+        df["hour"] = dt.dt.hour
+        df["day"]  = dt.dt.dayofweek
+    else:
+        df["hour"] = 10
+        df["day"]  = datetime.now().weekday()
+
+    # ── Relative return vs index (stub = 0 if nifty not available) ───────────
+    if "nifty_return" not in df.columns:
+        df["nifty_return"]  = 0.0
+        df["nifty_trend"]   = 0
+        df["relative_return"] = df["return"]
+    else:
+        df["relative_return"] = df["return"] - df["nifty_return"]
+        df["nifty_trend"]     = (df["nifty_return"] > 0).astype(int)
+
+    # ── Derived (EXTRA) features ──────────────────────────────────────────────
+    df["return_regime"]  = df["log_return"].rolling(20, min_periods=1).mean().fillna(0)
+    df["vol_adj_mom_5"]  = df["momentum_pct_5"] / df["volatility_5"].replace(0, 1e-6)
+    df["vol_adj_mom_10"] = df["momentum_pct_10"] / df["volatility_10"].replace(0, 1e-6)
+    df["rsi_divergence"] = df["rsi"] - df["rsi_1h"]
+    df["macd_cross"]     = df["macd_pct"] - df["macd_signal_pct"]
+    df["vwap_atr_dist"]  = (c - df["vwap"]) / df["atr_14"].replace(0, 1e-6)
+    df["bb_squeeze"]     = (
+        df["bb_width_pct"] < df["bb_width_pct"].rolling(20, min_periods=1).mean()
+    ).astype(int)
+    vol_ma5  = v.rolling(5,  min_periods=1).mean()
+    df["vol_trend"]    = (vol_ma5 / vol_ma20).fillna(1.0)
+    df["candle_score"] = df["body_pct"] * np.sign(df["return"])
+    df["mtf_align"]    = (
+        (df["trend"] == df["trend_15m"]) & (df["trend"] == df["trend_1h"])
+    ).astype(int)
+
+    df.fillna(0, inplace=True)
+    return df
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  NSELiveFeed
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class NSELiveFeed:
+    """
+    Market data feed for NSE symbols.
+
+    Parameters
+    ----------
+    symbols : list[str]
+        NSE tickers, e.g. ["HDFCBANK", "TCS"].
+    mode : "live" | "replay"
+        "live"   – fetches real data from Yahoo Finance every `interval` seconds.
+        "replay" – streams rows from `replay_csv` at `replay_speed` rows/sec.
+    interval : int
+        Seconds between live data polls (default 60 = 1-minute bars).
+    history_bars : int
+        Number of past bars to pre-load for indicator warm-up (default 60).
+    replay_csv : str
+        Path to CSV for replay mode.
+    replay_speed : float
+        Bars per second to emit in replay mode (default 1 bar/sec).
+    """
+
+    def __init__(
+        self,
+        symbols:       List[str] = None,
+        mode:          str       = "live",
+        interval:      int       = 60,
+        history_bars:  int       = 60,
+        replay_csv:    str       = "data_sheet.csv",
+        replay_speed:  float     = 1.0,
+    ):
+        self.symbols      = symbols or list(NSE_TO_YF.keys())
+        self.mode         = mode.lower()
+        self.interval     = interval
+        self.history_bars = history_bars
+        self.replay_csv   = replay_csv
+        self.replay_speed = replay_speed
+
+        # Per-symbol OHLCV history (rolling buffer for indicator computation)
+        self._history: Dict[str, pd.DataFrame] = {}
+
+        # Latest computed bar per symbol
+        self._latest_bars: Dict[str, Optional[dict]] = {s: None for s in self.symbols}
+
+        if self.mode == "live":
+            self._prefetch_history()
+
+    # ── Public API ────────────────────────────────────────────────────────────
+
+    def get_latest_bars(self) -> Dict[str, Optional[dict]]:
+        """
+        Fetch / compute the latest bar for every symbol.
+        In live mode this makes a Yahoo Finance call.
+        Returns {symbol: bar_dict or None}.
+        """
+        if self.mode == "live":
+            return self._fetch_live_bars()
+        else:
+            raise RuntimeError("Use stream() in replay mode.")
+
+    def stream(self) -> Iterator[dict]:
+        """
+        Yield bar dicts one at a time.
+        In live mode: yields all symbols' bars then sleeps `interval` seconds.
+        In replay mode: yields historical bars at `replay_speed` bars/second.
+        """
+        if self.mode == "replay":
+            yield from self._replay_stream()
+        else:
+            yield from self._live_stream()
+
+    # ── Live mode ─────────────────────────────────────────────────────────────
+
+    def _prefetch_history(self):
+        """Download enough history to warm up all rolling indicators."""
+        logger.info(f"Pre-fetching {self.history_bars} bars history for {self.symbols} …")
+        try:
+            import yfinance as yf
+        except ImportError:
+            logger.warning("yfinance not installed. Run: pip install yfinance")
+            return
+
+        nifty_hist = None
+        try:
+            nifty_hist = yf.download(
+                NIFTY_TICKER, period="6mo", interval="1d",
+                progress=False, auto_adjust=True
+            )
+        except Exception:
+            pass
+
+        for sym in self.symbols:
+            yf_ticker = NSE_TO_YF.get(sym, sym + YF_SUFFIX)
+            try:
+                raw = yf.download(
+                    yf_ticker, period="6mo", interval="1d",
+                    progress=False, auto_adjust=True
+                )
+                if raw.empty:
+                    logger.warning(f"No data for {sym}")
+                    continue
+
+                raw = raw.rename(columns=str.lower)
+                raw.index.name = "datetime"
+                raw = raw.reset_index()
+                raw["symbol"] = sym
+
+                if nifty_hist is not None and not nifty_hist.empty:
+                    nifty_ret = nifty_hist["Close"].pct_change().fillna(0)
+                    nifty_ret.index = pd.to_datetime(nifty_ret.index, utc=True)
+                    raw["datetime"] = pd.to_datetime(raw["datetime"], utc=True)
+                    raw = raw.set_index("datetime")
+                    raw["nifty_return"] = nifty_ret.reindex(raw.index, fill_value=0)
+                    raw = raw.reset_index()
+
+                self._history[sym] = raw.tail(self.history_bars + 10).reset_index(drop=True)
+                logger.info(f"  {sym}: {len(self._history[sym])} bars loaded")
+            except Exception as exc:
+                logger.error(f"Pre-fetch failed for {sym}: {exc}")
+
+    def _fetch_live_bars(self) -> Dict[str, Optional[dict]]:
+        """Poll Yahoo Finance for the latest bar for each symbol."""
+        try:
+            import yfinance as yf
+        except ImportError:
+            logger.error("yfinance not installed. Run: pip install yfinance")
+            return {s: None for s in self.symbols}
+
+        result: Dict[str, Optional[dict]] = {}
+
+        # Fetch Nifty for relative-return feature
+        nifty_ret = 0.0
+        try:
+            nifty_data = yf.download(
+                NIFTY_TICKER, period="5d", interval="1d",
+                progress=False, auto_adjust=True
+            )
+            if not nifty_data.empty:
+                nifty_ret = float(nifty_data["Close"].pct_change().iloc[-1] or 0)
+        except Exception:
+            pass
+
+        for sym in self.symbols:
+            yf_ticker = NSE_TO_YF.get(sym, sym + YF_SUFFIX)
+            try:
+                raw = yf.download(
+                    yf_ticker, period="5d", interval="1d",
+                    progress=False, auto_adjust=True
+                )
+                if raw.empty:
+                    result[sym] = None
+                    continue
+
+                raw = raw.rename(columns=str.lower)
+                raw.index.name = "datetime"
+                raw = raw.reset_index()
+                raw["symbol"]       = sym
+                raw["nifty_return"] = nifty_ret
+
+                # Append to history and recompute indicators on full window
+                if sym in self._history:
+                    combined = pd.concat(
+                        [self._history[sym], raw], ignore_index=True
+                    ).drop_duplicates("datetime").sort_values("datetime")
+                else:
+                    combined = raw
+
+                combined = _build_indicators(combined)
+                self._history[sym] = combined.tail(self.history_bars + 10).reset_index(drop=True)
+
+                # Latest bar as dict
+                latest = combined.iloc[-1].to_dict()
+                latest["symbol"] = sym
+                result[sym]      = latest
+                self._latest_bars[sym] = latest
+
+            except Exception as exc:
+                logger.error(f"Live fetch failed for {sym}: {exc}")
+                result[sym] = None
+
+        return result
+
+    def _live_stream(self) -> Iterator[dict]:
+        """Yield all symbols' bars every `interval` seconds indefinitely."""
+        logger.info(
+            f"Live stream started — symbols: {self.symbols}  "
+            f"interval: {self.interval}s"
+        )
+        while True:
+            bars = self._fetch_live_bars()
+            for sym, bar in bars.items():
+                if bar is not None:
+                    yield bar
+            logger.info(f"Sleeping {self.interval}s …")
+            time.sleep(self.interval)
+
+    # ── Replay mode ───────────────────────────────────────────────────────────
+
+    def _replay_stream(self) -> Iterator[dict]:
+        """
+        Stream historical bars from CSV in chronological order.
+        Computes all indicators from the rolling per-symbol history so the
+        bar dict is identical in schema to what the live feed produces.
+        """
+        logger.info(f"Replay mode — loading {self.replay_csv} …")
+
+        df_all = pd.read_csv(self.replay_csv)
+        df_all["datetime"] = pd.to_datetime(df_all["datetime"], utc=True)
+        df_all.sort_values("datetime", inplace=True)
+        df_all.reset_index(drop=True, inplace=True)
+
+        # Filter to requested symbols
+        if self.symbols:
+            df_all = df_all[df_all["symbol"].isin(self.symbols)]
+
+        total = len(df_all)
+        logger.info(f"  {total:,} bars to replay across {df_all['symbol'].nunique()} symbols")
+
+        sleep_time = 1.0 / max(self.replay_speed, 0.001)
+
+        for i, (_, row) in enumerate(df_all.iterrows()):
+            sym = row["symbol"]
+
+            # Maintain per-symbol rolling buffer
+            if sym not in self._history:
+                self._history[sym] = pd.DataFrame()
+
+            new_row = pd.DataFrame([row.to_dict()])
+            self._history[sym] = pd.concat(
+                [self._history[sym], new_row], ignore_index=True
+            ).tail(self.history_bars + 10)
+
+            # Recompute indicators on the buffer
+            buf = self._history[sym].copy()
+            buf = _build_indicators(buf)
+            self._history[sym] = buf
+
+            # Latest bar
+            bar = buf.iloc[-1].to_dict()
+            bar["symbol"] = sym
+
+            yield bar
+
+            if self.replay_speed < 1000:    # no sleep for benchmark mode
+                time.sleep(sleep_time)
+
+    # ── Utility ───────────────────────────────────────────────────────────────
+
+    def latest(self, symbol: str) -> Optional[dict]:
+        """Return the last bar dict computed for a symbol (live mode)."""
+        return self._latest_bars.get(symbol)

@@ -1,0 +1,660 @@
+"""
+FakeBroker.py
+=============
+Paper-trading broker that behaves exactly like a real broker.
+
+Capabilities
+------------
+  • Maintains a live portfolio: cash balance, open positions, realised P&L
+  • Accepts BUY / SELL / COVER orders from the Executor
+  • Simulates slippage and brokerage on every fill
+  • Enforces risk rules: max positions, max position size, margin check
+  • Tracks stop-loss and take-profit for every open position
+  • Generates detailed trade records, account statements, and P&L reports
+  • Persists all data to JSON files so state survives restarts
+  • Thread-safe: can be called from a multi-symbol live loop
+
+Portfolio state
+---------------
+  cash          – free cash available for new trades
+  equity        – cash + market value of all open positions
+  used_margin   – capital locked in open positions (entry value)
+  open_positions – {symbol: Position}
+  trade_log     – list of every completed trade (filled OrderRecord)
+  order_history – list of every order ever placed (all statuses)
+
+Order lifecycle
+---------------
+  PENDING → FILLED   (immediate fill at close price + slippage)
+           → REJECTED (margin / risk rule violation)
+
+Data files (in BROKER_DATA_DIR)
+--------------------------------
+  portfolio.json   – live portfolio snapshot (reloaded on restart)
+  trade_log.json   – all completed trades
+  order_log.json   – all orders (pending + filled + rejected)
+  statement.json   – daily account statement snapshots
+"""
+
+from __future__ import annotations
+
+import json
+from utils.logger import Logger
+import os
+import threading
+import uuid
+from dataclasses import dataclass, field, asdict
+from datetime import datetime, timezone
+from typing import Dict, List, Optional
+
+logger = Logger("FakeBroker")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Data models
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class Position:
+    """A single open position held in the portfolio."""
+    symbol:       str
+    qty:          float          # number of shares / units
+    entry_price:  float          # average fill price
+    entry_time:   str            # ISO datetime
+    stop_loss:    float          # absolute SL price
+    take_profit:  float          # absolute TP price
+    entry_value:  float          # qty × entry_price  (locked capital)
+    brokerage_in: float          # brokerage paid on entry
+
+    # Updated mark-to-market on each tick
+    current_price: float = 0.0
+    unrealised_pnl: float = 0.0
+    unrealised_pct: float = 0.0
+
+    def mark(self, price: float):
+        """Update current price and unrealised P&L."""
+        self.current_price   = price
+        self.unrealised_pnl  = self.qty * (price - self.entry_price)
+        self.unrealised_pct  = (price - self.entry_price) / self.entry_price
+
+    def market_value(self) -> float:
+        return self.qty * self.current_price
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class OrderRecord:
+    """Immutable record of every order placed."""
+    order_id:    str
+    symbol:      str
+    side:        str             # "BUY" | "SELL" | "COVER"
+    qty:         float
+    order_price: float           # requested price (close price from signal)
+    status:      str             # "PENDING" | "FILLED" | "REJECTED"
+    placed_at:   str             # ISO datetime
+
+    # Filled fields (set on fill)
+    fill_price:  float  = 0.0
+    fill_time:   str    = ""
+    slippage:    float  = 0.0
+    brokerage:   float  = 0.0
+    pnl:         float  = 0.0   # realised P&L (for COVER / SELL)
+    reject_reason: str  = ""
+    kelly_fraction: float = 0.0
+    confidence:  float  = 0.0
+    pred_return: float  = 0.0
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class AccountStatement:
+    """Daily / per-event account snapshot."""
+    timestamp:      str
+    event:          str          # "TRADE" | "MTM" | "DAILY_CLOSE"
+    cash:           float
+    equity:         float
+    used_margin:    float
+    open_pnl:       float
+    realised_pnl:   float
+    n_positions:    int
+    day_pnl:        float = 0.0
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  FakeBroker
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class FakeBroker:
+    """
+    Paper-trading broker with full portfolio management.
+
+    Parameters
+    ----------
+    initial_balance : float
+        Starting cash (e.g. 100_000.0).
+    slippage_pct : float
+        One-way slippage applied to every fill (e.g. 0.0003 = 0.03%).
+    brokerage_pct : float
+        One-way brokerage applied to every fill (e.g. 0.0002 = 0.02%).
+    max_positions : int
+        Maximum simultaneous open positions.
+    data_dir : str
+        Directory to persist portfolio and log files.
+    """
+
+    SLIPPAGE_PCT   = 0.0003
+    BROKERAGE_PCT  = 0.0002
+    MAX_POSITIONS  = 5
+    DATA_DIR       = "broker_data"
+
+    def __init__(
+        self,
+        initial_balance: float = 100_000.0,
+        slippage_pct:    float  = SLIPPAGE_PCT,
+        brokerage_pct:   float  = BROKERAGE_PCT,
+        max_positions:   int    = MAX_POSITIONS,
+        data_dir:        str    = DATA_DIR,
+    ):
+        self.initial_balance = initial_balance
+        self.slippage_pct    = slippage_pct
+        self.brokerage_pct   = brokerage_pct
+        self.max_positions   = max_positions
+        self.data_dir        = data_dir
+
+        # ── Thread safety ─────────────────────────────────────────────────────
+        self._lock = threading.Lock()
+
+        # ── Live portfolio state ──────────────────────────────────────────────
+        self.cash:          float               = initial_balance
+        self.realised_pnl:  float               = 0.0
+        self.open_positions: Dict[str, Position] = {}
+        self.trade_log:     List[OrderRecord]   = []
+        self.order_history: List[OrderRecord]   = []
+        self.statements:    List[AccountStatement] = []
+
+        # Day tracking
+        self._day_start_equity: float = initial_balance
+        self._today:            str   = self._now()[:10]
+
+        # ── Persist / restore ─────────────────────────────────────────────────
+        os.makedirs(data_dir, exist_ok=True)
+        self._restore()
+
+        logger.info(
+            f"FakeBroker ready — balance: ₹{self.cash:,.2f}  "
+            f"positions: {len(self.open_positions)}  "
+            f"data_dir: '{data_dir}'"
+        )
+
+    # ═══════════════════════════════════════════════════════════════════════════
+    #  Public Order API
+    # ═══════════════════════════════════════════════════════════════════════════
+
+    def place_buy(
+        self,
+        symbol:        str,
+        price:         float,
+        kelly_fraction: float,
+        stop_loss:     float,
+        take_profit:   float,
+        confidence:    float = 0.0,
+        pred_return:   float = 0.0,
+    ) -> OrderRecord:
+        """
+        Open a new long position.
+
+        Parameters
+        ----------
+        symbol        : Ticker string.
+        price         : Current close price (fill reference).
+        kelly_fraction: Position size as fraction of current equity.
+        stop_loss     : Absolute SL price.
+        take_profit   : Absolute TP price.
+        confidence    : Model confidence (stored for reference).
+        pred_return   : Model predicted return (stored for reference).
+
+        Returns
+        -------
+        OrderRecord with status FILLED or REJECTED.
+        """
+        with self._lock:
+            order = OrderRecord(
+                order_id    = self._new_id(),
+                symbol      = symbol,
+                side        = "BUY",
+                qty         = 0.0,
+                order_price = price,
+                status      = "PENDING",
+                placed_at   = self._now(),
+                kelly_fraction = kelly_fraction,
+                confidence  = confidence,
+                pred_return = pred_return,
+            )
+            self.order_history.append(order)
+
+            # ── Risk checks ───────────────────────────────────────────────────
+            reject = self._check_buy_risk(symbol, price, kelly_fraction)
+            if reject:
+                order.status        = "REJECTED"
+                order.reject_reason = reject
+                logger.warning(f"ORDER REJECTED [{symbol}] {reject}")
+                self._save()
+                return order
+
+            # ── Compute fill ──────────────────────────────────────────────────
+            equity       = self.equity()
+            position_val = equity * kelly_fraction
+            fill_price   = price * (1 + self.slippage_pct)
+            brokerage    = position_val * self.brokerage_pct
+            qty          = position_val / fill_price
+
+            # Deduct cash
+            total_cost        = position_val + brokerage
+            self.cash        -= total_cost
+
+            # Open position
+            pos = Position(
+                symbol       = symbol,
+                qty          = qty,
+                entry_price  = fill_price,
+                entry_time   = self._now(),
+                stop_loss    = stop_loss,
+                take_profit  = take_profit,
+                entry_value  = position_val,
+                brokerage_in = brokerage,
+                current_price= fill_price,
+            )
+            self.open_positions[symbol] = pos
+
+            # Finalise order record
+            order.status     = "FILLED"
+            order.qty        = qty
+            order.fill_price = fill_price
+            order.fill_time  = self._now()
+            order.slippage   = price * self.slippage_pct * qty
+            order.brokerage  = brokerage
+
+            logger.info(
+                f"BUY FILLED  {symbol:<12}  qty={qty:.4f}  "
+                f"fill=₹{fill_price:.2f}  value=₹{position_val:,.2f}  "
+                f"brok=₹{brokerage:.2f}  cash_left=₹{self.cash:,.2f}"
+            )
+
+            self._snapshot("TRADE")
+            self._save()
+            return order
+
+    def place_cover(
+        self,
+        symbol: str,
+        price:  float,
+        reason: str = "SIGNAL",
+    ) -> OrderRecord:
+        """
+        Close an open long position (cover / sell).
+
+        Parameters
+        ----------
+        symbol : Ticker to close.
+        price  : Current close price (fill reference).
+        reason : Why we're closing — "SIGNAL" | "SL_HIT" | "TP_HIT" | "FORCED"
+        """
+        with self._lock:
+            order = OrderRecord(
+                order_id    = self._new_id(),
+                symbol      = symbol,
+                side        = "COVER",
+                qty         = 0.0,
+                order_price = price,
+                status      = "PENDING",
+                placed_at   = self._now(),
+            )
+            self.order_history.append(order)
+
+            if symbol not in self.open_positions:
+                order.status        = "REJECTED"
+                order.reject_reason = f"No open position for {symbol}"
+                logger.warning(f"COVER REJECTED: no position for {symbol}")
+                self._save()
+                return order
+
+            pos        = self.open_positions.pop(symbol)
+            fill_price = price * (1 - self.slippage_pct)
+            brokerage  = pos.entry_value * self.brokerage_pct
+            gross_pnl  = pos.qty * (fill_price - pos.entry_price)
+            net_pnl    = gross_pnl - brokerage - pos.brokerage_in
+            proceeds   = pos.qty * fill_price - brokerage
+
+            self.cash         += proceeds
+            self.realised_pnl += net_pnl
+
+            order.status     = "FILLED"
+            order.qty        = pos.qty
+            order.fill_price = fill_price
+            order.fill_time  = self._now()
+            order.slippage   = price * self.slippage_pct * pos.qty
+            order.brokerage  = brokerage
+            order.pnl        = net_pnl
+
+            self.trade_log.append(order)
+
+            pnl_sign = "🟢" if net_pnl >= 0 else "🔴"
+            logger.info(
+                f"COVER FILLED {symbol:<12}  qty={pos.qty:.4f}  "
+                f"fill=₹{fill_price:.2f}  net_pnl={pnl_sign}₹{net_pnl:+,.2f}  "
+                f"reason={reason}  cash=₹{self.cash:,.2f}"
+            )
+
+            self._snapshot("TRADE")
+            self._save()
+            return order
+
+    def check_sl_tp(self, symbol: str, current_price: float) -> Optional[str]:
+        """
+        Check whether a position has hit its SL or TP.
+        Returns "SL_HIT" | "TP_HIT" | None.
+        Does NOT close the position – call place_cover() after.
+        """
+        if symbol not in self.open_positions:
+            return None
+        pos = self.open_positions[symbol]
+        pos.mark(current_price)
+        if current_price <= pos.stop_loss:
+            return "SL_HIT"
+        if current_price >= pos.take_profit:
+            return "TP_HIT"
+        return None
+
+    def mark_to_market(self, prices: dict[str, float]):
+        """
+        Update all open positions with current prices.
+
+        Parameters
+        ----------
+        prices : {symbol: current_price}
+        """
+        with self._lock:
+            for sym, price in prices.items():
+                if sym in self.open_positions:
+                    self.open_positions[sym].mark(price)
+
+    # ═══════════════════════════════════════════════════════════════════════════
+    #  Portfolio metrics
+    # ═══════════════════════════════════════════════════════════════════════════
+
+    def equity(self) -> float:
+        """Total account value = cash + market value of all open positions."""
+        return self.cash + sum(
+            p.market_value() for p in self.open_positions.values()
+        )
+
+    def used_margin(self) -> float:
+        """Capital locked in open positions."""
+        return sum(p.entry_value for p in self.open_positions.values())
+
+    def open_pnl(self) -> float:
+        """Unrealised P&L across all open positions."""
+        return sum(p.unrealised_pnl for p in self.open_positions.values())
+
+    def total_pnl(self) -> float:
+        return self.realised_pnl + self.open_pnl()
+
+    def total_return_pct(self) -> float:
+        return (self.equity() - self.initial_balance) / self.initial_balance * 100
+
+    def portfolio_summary(self) -> dict:
+        eq = self.equity()
+        return {
+            "initial_balance":  self.initial_balance,
+            "cash":             round(self.cash, 2),
+            "equity":           round(eq, 2),
+            "used_margin":      round(self.used_margin(), 2),
+            "open_pnl":         round(self.open_pnl(), 2),
+            "realised_pnl":     round(self.realised_pnl, 2),
+            "total_pnl":        round(self.total_pnl(), 2),
+            "total_return_pct": round(self.total_return_pct(), 4),
+            "n_open_positions": len(self.open_positions),
+            "n_trades":         len(self.trade_log),
+            "n_orders":         len(self.order_history),
+            "open_positions":   {
+                sym: {
+                    "qty":           round(p.qty, 4),
+                    "entry_price":   round(p.entry_price, 2),
+                    "current_price": round(p.current_price, 2),
+                    "unrealised_pnl": round(p.unrealised_pnl, 2),
+                    "unrealised_pct": round(p.unrealised_pct * 100, 2),
+                    "stop_loss":     round(p.stop_loss, 2),
+                    "take_profit":   round(p.take_profit, 2),
+                    "entry_time":    p.entry_time,
+                }
+                for sym, p in self.open_positions.items()
+            },
+        }
+
+    def trade_report(self) -> dict:
+        """Summarise all completed trades."""
+        if not self.trade_log:
+            return {"message": "No completed trades yet."}
+
+        pnls    = [t.pnl for t in self.trade_log]
+        wins    = [p for p in pnls if p > 0]
+        losses  = [p for p in pnls if p <= 0]
+        gp      = sum(wins)
+        gl      = abs(sum(losses))
+
+        return {
+            "total_trades":    len(self.trade_log),
+            "winning_trades":  len(wins),
+            "losing_trades":   len(losses),
+            "win_rate_pct":    round(len(wins) / len(pnls) * 100, 2),
+            "gross_profit":    round(gp, 2),
+            "gross_loss":      round(gl, 2),
+            "net_pnl":         round(self.realised_pnl, 2),
+            "profit_factor":   round(gp / gl, 4) if gl > 0 else float("inf"),
+            "avg_win":         round(sum(wins)   / len(wins),   2) if wins   else 0,
+            "avg_loss":        round(sum(losses) / len(losses), 2) if losses else 0,
+            "best_trade":      round(max(pnls), 2),
+            "worst_trade":     round(min(pnls), 2),
+            "trades": [t.to_dict() for t in self.trade_log[-20:]],   # last 20
+        }
+
+    def print_portfolio(self):
+        """Pretty-print current portfolio state to console."""
+        s  = self.portfolio_summary()
+        eq = s["equity"]
+
+        print("\n" + "═" * 62)
+        print("  FAKE BROKER  –  PORTFOLIO SNAPSHOT")
+        print("═" * 62)
+        print(f"  Initial Balance  : ₹{s['initial_balance']:>12,.2f}")
+        print(f"  Cash Available   : ₹{s['cash']:>12,.2f}")
+        print(f"  Open Positions   : ₹{s['used_margin']:>12,.2f}")
+        print(f"  Total Equity     : ₹{eq:>12,.2f}  ({s['total_return_pct']:+.2f}%)")
+        print(f"  Unrealised P&L   : ₹{s['open_pnl']:>+12,.2f}")
+        print(f"  Realised P&L     : ₹{s['realised_pnl']:>+12,.2f}")
+        print(f"  Total P&L        : ₹{s['total_pnl']:>+12,.2f}")
+        print("─" * 62)
+        if s["open_positions"]:
+            print(f"  {'Symbol':<12} {'Qty':>8} {'Entry':>8} {'LTP':>8} "
+                  f"{'Unreal P&L':>12} {'SL':>8} {'TP':>8}")
+            print("  " + "-" * 60)
+            for sym, p in s["open_positions"].items():
+                sign = "+" if p["unrealised_pnl"] >= 0 else ""
+                print(f"  {sym:<12} {p['qty']:>8.2f} {p['entry_price']:>8.2f} "
+                      f"{p['current_price']:>8.2f} "
+                      f"{sign}{p['unrealised_pnl']:>11,.2f} "
+                      f"{p['stop_loss']:>8.2f} {p['take_profit']:>8.2f}")
+        else:
+            print("  No open positions.")
+        print("─" * 62)
+        print(f"  Completed trades : {s['n_trades']}   "
+              f"Orders placed : {s['n_orders']}")
+        print("═" * 62)
+
+    def print_trade_report(self):
+        """Pretty-print trade performance report."""
+        r = self.trade_report()
+        if "message" in r:
+            print(f"\n  {r['message']}")
+            return
+
+        print("\n" + "═" * 62)
+        print("  FAKE BROKER  –  TRADE PERFORMANCE REPORT")
+        print("═" * 62)
+        print(f"  Total Trades     : {r['total_trades']}")
+        print(f"  Winning Trades   : {r['winning_trades']} "
+              f"({r['win_rate_pct']:.1f}% win rate)")
+        print(f"  Losing Trades    : {r['losing_trades']}")
+        print(f"  Gross Profit     : ₹{r['gross_profit']:>10,.2f}")
+        print(f"  Gross Loss       : ₹{r['gross_loss']:>10,.2f}")
+        print(f"  Net Realised P&L : ₹{r['net_pnl']:>+10,.2f}")
+        print(f"  Profit Factor    : {r['profit_factor']:.4f}")
+        print(f"  Avg Win          : ₹{r['avg_win']:>10,.2f}")
+        print(f"  Avg Loss         : ₹{r['avg_loss']:>10,.2f}")
+        print(f"  Best Trade       : ₹{r['best_trade']:>+10,.2f}")
+        print(f"  Worst Trade      : ₹{r['worst_trade']:>+10,.2f}")
+        print("─" * 62)
+        if r["trades"]:
+            print(f"  {'Symbol':<12} {'Side':<6} {'Qty':>8} {'Fill':>8} "
+                  f"{'P&L':>10} {'Time'}")
+            print("  " + "-" * 60)
+            for t in r["trades"]:
+                sign = "+" if t["pnl"] >= 0 else ""
+                print(f"  {t['symbol']:<12} {t['side']:<6} {t['qty']:>8.2f} "
+                      f"{t['fill_price']:>8.2f} "
+                      f"{sign}{t['pnl']:>9,.2f}  {t['fill_time'][:19]}")
+        print("═" * 62)
+
+    # ═══════════════════════════════════════════════════════════════════════════
+    #  Persistence
+    # ═══════════════════════════════════════════════════════════════════════════
+
+    def _save(self):
+        """Persist full broker state to JSON files."""
+        try:
+            # Portfolio snapshot
+            port = {
+                "initial_balance": self.initial_balance,
+                "cash":            self.cash,
+                "realised_pnl":    self.realised_pnl,
+                "open_positions":  {
+                    sym: p.to_dict()
+                    for sym, p in self.open_positions.items()
+                },
+            }
+            self._write_json("portfolio.json", port)
+            self._write_json(
+                "trade_log.json",
+                [t.to_dict() for t in self.trade_log],
+            )
+            self._write_json(
+                "order_log.json",
+                [o.to_dict() for o in self.order_history],
+            )
+            self._write_json(
+                "statement.json",
+                [s.to_dict() for s in self.statements],
+            )
+        except Exception as exc:
+            logger.error(f"Save failed: {exc}")
+
+    def _restore(self):
+        """Reload broker state from JSON files if they exist."""
+        port_path = os.path.join(self.data_dir, "portfolio.json")
+        if not os.path.exists(port_path):
+            return
+        try:
+            port             = self._read_json("portfolio.json")
+            self.cash        = port.get("cash", self.initial_balance)
+            self.realised_pnl= port.get("realised_pnl", 0.0)
+            for sym, pd_ in port.get("open_positions", {}).items():
+                self.open_positions[sym] = Position(**pd_)
+
+            trades = self._read_json("trade_log.json") or []
+            self.trade_log = [OrderRecord(**t) for t in trades]
+
+            orders = self._read_json("order_log.json") or []
+            self.order_history = [OrderRecord(**o) for o in orders]
+
+            stmts = self._read_json("statement.json") or []
+            self.statements = [AccountStatement(**s) for s in stmts]
+
+            logger.info(
+                f"State restored — cash=₹{self.cash:,.2f}  "
+                f"positions={len(self.open_positions)}  "
+                f"trades={len(self.trade_log)}"
+            )
+        except Exception as exc:
+            logger.error(f"Restore failed (starting fresh): {exc}")
+
+    def _snapshot(self, event: str):
+        eq  = self.equity()
+        day = self._now()[:10]
+
+        if day != self._today:
+            self._day_start_equity = eq
+            self._today = day
+
+        stmt = AccountStatement(
+            timestamp    = self._now(),
+            event        = event,
+            cash         = self.cash,
+            equity       = eq,
+            used_margin  = self.used_margin(),
+            open_pnl     = self.open_pnl(),
+            realised_pnl = self.realised_pnl,
+            n_positions  = len(self.open_positions),
+            day_pnl      = eq - self._day_start_equity,
+        )
+        self.statements.append(stmt)
+
+    def _write_json(self, filename: str, data):
+        path = os.path.join(self.data_dir, filename)
+        with open(path, "w") as f:
+            json.dump(data, f, indent=2, default=str)
+
+    def _read_json(self, filename: str):
+        path = os.path.join(self.data_dir, filename)
+        if not os.path.exists(path):
+            return None
+        with open(path) as f:
+            return json.load(f)
+
+    # ═══════════════════════════════════════════════════════════════════════════
+    #  Risk checks
+    # ═══════════════════════════════════════════════════════════════════════════
+
+    def _check_buy_risk(
+        self, symbol: str, price: float, kelly_fraction: float
+    ) -> Optional[str]:
+        """Return rejection reason string, or None if all checks pass."""
+        if symbol in self.open_positions:
+            return f"Already holding position in {symbol}"
+        if len(self.open_positions) >= self.max_positions:
+            return f"Max positions reached ({self.max_positions})"
+        eq  = self.equity()
+        pos = eq * kelly_fraction
+        if pos > self.cash:
+            return (
+                f"Insufficient cash ₹{self.cash:,.2f} for "
+                f"position ₹{pos:,.2f}"
+            )
+        if pos <= 0:
+            return "Position size is zero or negative"
+        return None
+
+    # ── Utilities ─────────────────────────────────────────────────────────────
+    @staticmethod
+    def _now() -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+    @staticmethod
+    def _new_id() -> str:
+        return "ORD-" + uuid.uuid4().hex[:8].upper()
