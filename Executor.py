@@ -31,8 +31,9 @@ import argparse
 from utils.logger import Logger
 import os
 import time
+import json
 from datetime import datetime, timezone
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 import pandas as pd
 
@@ -84,6 +85,10 @@ class Executor:
         self._signals_seen:  int            = 0
         self._buys_executed: int            = 0
         self._sells_executed:int            = 0
+        
+        # Dashboard tracking
+        self._best_signal: Optional[Signal] = None
+        self._last_network_ms: float        = 0.0
 
     # ── Public entry point ────────────────────────────────────────────────────
 
@@ -103,19 +108,23 @@ class Executor:
         )
         print("\n" + "═" * 70)
         print("  EXECUTOR  –  LIVE TRADING LOOP STARTED")
-        print(f"  Mode     : {self.feed.mode.upper()}")
-        print(f"  Symbols  : {self.feed.symbols}")
-        print(f"  Balance  : ₹{self.broker.initial_balance:,.2f}")
-        print(f"  Max hold : {self.max_hold_bars} bars")
+        print(f"  Mode      : {self.feed.mode.upper()}")
+        print(f"  Symbols   : {self.feed.symbols}")
+        print(f"  Capital   : ₹{self.broker.initial_balance:,.2f}  (Resumed Equity: ₹{self.broker.equity():,.2f})")
+        print(f"  Max hold  : {self.max_hold_bars} bars")
         print("═" * 70 + "\n")
 
         try:
             for bar in self.feed.stream():
+                t_start = time.time()
                 self._process_bar(bar)
                 self._bar_count += 1
+                
+                # Latency tracking
+                latency_ai = (time.time() - t_start) * 1000  # ms
 
                 if self._bar_count % self.dashboard_every == 0:
-                    self._print_dashboard()
+                    self._print_dashboard(latency_ai)
 
                 if max_bars and self._bar_count >= max_bars:
                     logger.info(f"Reached max_bars={max_bars}, stopping.")
@@ -143,6 +152,10 @@ class Executor:
         # ── Step 1: Engine signal ──────────────────────────────────────────────
         signal: Signal = self.engine.push(bar)
         self._signals_seen += 1
+
+        # Dashboard: track best current opportunity
+        if not self._best_signal or signal.confidence > self._best_signal.confidence:
+            self._best_signal = signal
 
         # ── Step 2: Manage existing position ──────────────────────────────────
         if sym in self.broker.open_positions:
@@ -203,7 +216,7 @@ class Executor:
 
     # ── Dashboard ─────────────────────────────────────────────────────────────
 
-    def _print_dashboard(self):
+    def _print_dashboard(self, latency_ms: float = 0.0):
         """Compact live dashboard printed to console after each bar."""
         eq  = self.broker.equity()
         ret = self.broker.total_return_pct()
@@ -211,14 +224,19 @@ class Executor:
         n_pos = len(self.broker.open_positions)
 
         sign = "🟢" if ret >= 0 else "🔴"
+        
+        # Best opportunity info
+        best_str = "Wait"
+        if self._best_signal:
+            b = self._best_signal
+            best_str = f"{b.symbol}({b.confidence*100:.0f}%)"
 
         print(
             f"\r{sign}  Bar#{self._bar_count:<5}  "
-            f"Equity=₹{eq:>10,.2f}  ({ret:+.2f}%)  "
-            f"P&L=₹{pnl:>+9,.2f}  "
-            f"Pos={n_pos}/{self.broker.max_positions}  "
-            f"Trades={len(self.broker.trade_log)}  "
-            f"Signals={self._signals_seen}",
+            f"Equity=₹{eq:>10,.2f} ({ret:+.2f}%)  "
+            f"Pos={n_pos}  "
+            f"Best:{best_str:<12}  "
+            f"AI:{latency_ms:>2.0f}ms",
             end="", flush=True
         )
 
@@ -267,6 +285,21 @@ def _here(*parts: str) -> str:
     return os.path.join(_EXECUTOR_DIR, *parts)
 
 
+def _load_watchlist_symbols(path: str) -> List[str]:
+    """Load symbols from watchlist.json and return the 'name' field for each."""
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path) as f:
+            data = json.load(f)
+            # Use 'name' if available, otherwise 'symbol'
+            symbols = [item.get("name", item.get("symbol")).replace("-EQ", "") for item in data]
+            return list(set(symbols)) # Unique list
+    except Exception as exc:
+        logger.error(f"Failed to load watchlist: {exc}")
+        return []
+
+
 def _parse_args():
     p = argparse.ArgumentParser(
         description="LightGBM Trading Executor",
@@ -286,13 +319,13 @@ def _parse_args():
                    help="Starting balance in Rs")
     p.add_argument("--symbols",
                    nargs="+",
-                   default=["HDFCBANK", "ICICIBANK", "INFY", "RELIANCE", "TCS"],
-                   help="NSE symbols to trade")
+                   default=None,
+                   help="NSE symbols to trade (default: loads from watchlist.json if available)")
     p.add_argument("--clf",
-                   default=_here("exports", "lgbm_highprofit_clf.txt"),
+                   default=_here("lgbm_highprofit_clf.txt"),
                    help="Classifier model file (absolute or relative to Executor.py)")
     p.add_argument("--reg",
-                   default=_here("exports", "lgbm_highprofit_reg.txt"),
+                   default=_here("lgbm_highprofit_reg.txt"),
                    help="Regressor model file (absolute or relative to Executor.py)")
     p.add_argument("--max-hold",
                    type=int, default=5,
@@ -301,11 +334,11 @@ def _parse_args():
                    default=_here("broker_data"),
                    help="Directory for broker portfolio/log files")
     p.add_argument("--replay-csv",
-                   default=_here("data_sheet.csv"),
+                   default=_here("exports", "data_sheet.csv"),
                    help=(
                        "Path to the pre-computed CSV for replay mode. "
                        "Absolute path recommended. "
-                       "Default: data_sheet.csv next to Executor.py"
+                       "Default: exports/data_sheet.csv next to Executor.py"
                    ))
     p.add_argument("--fresh",
                    action="store_true",
@@ -323,10 +356,22 @@ if __name__ == "__main__":
         print(f"  Wiped broker data at '{args.data_dir}' for a fresh start.\n")
 
     # ── Initialise components ─────────────────────────────────────────────────
+    # 1. Resolve symbols (CLI arg or watchlist.json)
+    trading_symbols = args.symbols
+    if not trading_symbols:
+        watchlist_path = _here("watchlist.json")
+        trading_symbols = _load_watchlist_symbols(watchlist_path)
+        if trading_symbols:
+            print(f"  Loaded {len(trading_symbols)} symbols from watchlist.json: {trading_symbols}")
+        else:
+            trading_symbols = ["HDFCBANK", "ICICIBANK", "INFY", "RELIANCE", "TCS"]
+            print(f"  Watchlist not found. Using defaults: {trading_symbols}")
+
     print("  Loading Engine …")
     engine = Engine(
         clf_path = args.clf,
         reg_path = args.reg,
+        known_symbols = trading_symbols
     )
 
     print("  Initialising FakeBroker …")
@@ -337,7 +382,7 @@ if __name__ == "__main__":
 
     print(f"  Starting NSELiveFeed ({('LIVE' if args.live else 'REPLAY')}) …")
     feed = NSELiveFeed(
-        symbols      = args.symbols,
+        symbols      = trading_symbols,
         mode         = "live" if args.live else "replay",
         replay_csv   = args.replay_csv,
         replay_speed = args.speed,

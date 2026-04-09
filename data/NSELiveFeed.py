@@ -263,7 +263,7 @@ class NSELiveFeed:
         self,
         symbols:       List[str] = None,
         mode:          str       = "live",
-        interval:      int       = 60,
+        interval:      int       = 20,
         history_bars:  int       = 60,
         replay_csv:    str       = "data_sheet.csv",
         replay_speed:  float     = 1.0,
@@ -325,6 +325,8 @@ class NSELiveFeed:
                 NIFTY_TICKER, period="6mo", interval="1d",
                 progress=False, auto_adjust=True
             )
+            if not nifty_hist.empty:
+                nifty_hist = nifty_hist[~nifty_hist.index.duplicated(keep='last')]
         except Exception:
             pass
 
@@ -339,9 +341,24 @@ class NSELiveFeed:
                     logger.warning(f"No data for {sym}")
                     continue
 
-                raw = raw.rename(columns=str.lower)
+                # 1. Flatten MultiIndex columns if present (from yfinance)
+                if isinstance(raw.columns, pd.MultiIndex):
+                    raw.columns = raw.columns.get_level_values(-1)
+
+                # 2. Lowercase columns BEFORE resetting index
+                raw.columns = [str(c).lower() for c in raw.columns]
+                
+                # 2b. Force unique columns (fixes 'Reindexing' error if multiple columns map to same name)
+                raw = raw.loc[:, ~raw.columns.duplicated()]
+                
+                # 3. Handle index -> column
                 raw.index.name = "datetime"
                 raw = raw.reset_index()
+                
+                # Ensure UTC standardization
+                raw["datetime"] = pd.to_datetime(raw["datetime"], utc=True)
+                
+                raw = raw.drop_duplicates(subset=["datetime"], keep='last')
                 raw["symbol"] = sym
 
                 if nifty_hist is not None and not nifty_hist.empty:
@@ -358,65 +375,91 @@ class NSELiveFeed:
                 logger.error(f"Pre-fetch failed for {sym}: {exc}")
 
     def _fetch_live_bars(self) -> Dict[str, Optional[dict]]:
-        """Poll Yahoo Finance for the latest bar for each symbol."""
+        """Poll Yahoo Finance for all symbols in a single batch call."""
         try:
             import yfinance as yf
         except ImportError:
             logger.error("yfinance not installed. Run: pip install yfinance")
             return {s: None for s in self.symbols}
 
-        result: Dict[str, Optional[dict]] = {}
+        result: Dict[str, Optional[dict]] = {s: None for s in self.symbols}
+        
+        # 1. Prepare tickers
+        all_tickers = [NSE_TO_YF.get(s, s + YF_SUFFIX) for s in self.symbols]
+        all_tickers.append(NIFTY_TICKER)
+        
+        t0 = time.time()
+        try:
+            # 2. Batch download (1 month lookback to stabilize indicators)
+            data = yf.download(
+                all_tickers, period="1mo", interval="1d",
+                group_by="ticker", progress=False, auto_adjust=True
+            )
+            fetch_time = time.time() - t0
+            logger.info(f"Batch fetch completed in {fetch_time:.2f}s")
+        except Exception as exc:
+            logger.error(f"Batch download failed: {exc}")
+            return result
 
-        # Fetch Nifty for relative-return feature
+        # 3. Extract Nifty return
         nifty_ret = 0.0
         try:
-            nifty_data = yf.download(
-                NIFTY_TICKER, period="5d", interval="1d",
-                progress=False, auto_adjust=True
-            )
-            if not nifty_data.empty:
-                nifty_ret = float(nifty_data["Close"].pct_change().iloc[-1] or 0)
-        except Exception:
-            pass
+            nifty_df = data[NIFTY_TICKER]
+            if not nifty_df.empty:
+                # Use latest completed candle or current price change
+                nifty_ret = float(nifty_df["Close"].pct_change().iloc[-1] or 0)
+        except Exception: pass
 
+        # 4. Process each symbol
         for sym in self.symbols:
             yf_ticker = NSE_TO_YF.get(sym, sym + YF_SUFFIX)
             try:
-                raw = yf.download(
-                    yf_ticker, period="5d", interval="1d",
-                    progress=False, auto_adjust=True
-                )
-                if raw.empty:
-                    result[sym] = None
-                    continue
+                sym_raw = data[yf_ticker].copy()
+                if sym_raw.empty: continue
+                
+                # Cleanup and Flatten Columns
+                if isinstance(sym_raw.columns, pd.MultiIndex):
+                    sym_raw.columns = sym_raw.columns.get_level_values(-1)
+                
+                sym_raw.columns = [str(c).lower() for c in sym_raw.columns]
+                
+                # Force unique columns
+                sym_raw = sym_raw.loc[:, ~sym_raw.columns.duplicated()]
 
-                raw = raw.rename(columns=str.lower)
-                raw.index.name = "datetime"
-                raw = raw.reset_index()
-                raw["symbol"]       = sym
-                raw["nifty_return"] = nifty_ret
+                sym_raw.index.name = "datetime"
+                sym_raw = sym_raw.reset_index()
+                
+                # Ensure UTC standardization
+                sym_raw["datetime"] = pd.to_datetime(sym_raw["datetime"], utc=True)
 
-                # Append to history and recompute indicators on full window
+                sym_raw = sym_raw.drop_duplicates(subset=["datetime"], keep='last')
+                sym_raw["symbol"]       = sym
+                sym_raw["nifty_return"] = nifty_ret
+                
+                # Update history and compute indicators
                 if sym in self._history:
-                    combined = pd.concat(
-                        [self._history[sym], raw], ignore_index=True
-                    ).drop_duplicates("datetime").sort_values("datetime")
+                    combined = pd.concat([self._history[sym], sym_raw], ignore_index=True)
+                    combined = combined.drop_duplicates("datetime", keep='last').sort_values("datetime")
                 else:
-                    combined = raw
-
+                    combined = sym_raw
+                
+                # FINAL SANITY CHECK: Columns and Index must be unique
+                combined = combined.loc[:, ~combined.columns.duplicated()]
+                
                 combined = _build_indicators(combined)
                 self._history[sym] = combined.tail(self.history_bars + 10).reset_index(drop=True)
-
-                # Latest bar as dict
+                
+                # Debug: Log indicator quality
+                if sym == self.symbols[0]: # Log only for first symbol to avoid spam
+                    logger.info(f"[{sym}] Buffer updated: {len(combined)} bars | RSI: {combined['rsi'].iloc[-1]:.1f}")
+                
+                # Final output
                 latest = combined.iloc[-1].to_dict()
-                latest["symbol"] = sym
-                result[sym]      = latest
+                result[sym] = latest
                 self._latest_bars[sym] = latest
-
             except Exception as exc:
-                logger.error(f"Live fetch failed for {sym}: {exc}")
-                result[sym] = None
-
+                logger.error(f"Processing failed for {sym}: {exc}")
+                
         return result
 
     def _live_stream(self) -> Iterator[dict]:

@@ -32,10 +32,12 @@ class Logger:
             while True:
                 file_path, log_line = cls._log_queue.get()
                 try:
+                    # ✅ Resilience: Recreate directory if missing (handles sudo rm -rf logs)
+                    os.makedirs(os.path.dirname(file_path), exist_ok=True)
                     with open(file_path, "a") as f:
                         f.write(log_line)
                 except Exception as e:
-                    print("[LOGGER ERROR]", e)
+                    print(f"[LOGGER ERROR] Failed to write to {file_path}: {e}")
                 finally:
                     cls._log_queue.task_done()
 

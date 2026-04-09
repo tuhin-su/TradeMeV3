@@ -58,6 +58,7 @@ from collections import deque
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
+from utils.logger import Logger
 
 import numpy as np
 import pandas as pd
@@ -192,11 +193,11 @@ class Engine:
     # ── Constructor ───────────────────────────────────────────────────────────
     def __init__(
         self,
-        clf_path:          str   = "exports/lgbm_highprofit_clf.txt",
-        reg_path:          str   = "exports/lgbm_highprofit_reg.txt",
+        clf_path:          str   = "lgbm_highprofit_clf.txt",
+        reg_path:          str   = "lgbm_highprofit_reg.txt",
         known_symbols:     Optional[List[str]] = None,
-        confidence_gate:   float = 0.40,
-        pred_return_gate:  float = 0.015,
+        confidence_gate:   float = 0.30,
+        pred_return_gate:  float = 0.010,
         stop_loss:         float = -0.03,
         take_profit:       float = 0.08,
         kelly_fraction:    float = 0.30,
@@ -213,14 +214,16 @@ class Engine:
         self.kelly_fraction   = kelly_fraction
         self.max_position_pct = max_position_pct
         self.window           = max(window, 25)   # need at least 25 for rolling-20
+        self.engine_logger    = Logger("AIEngine")
 
         # ── Models ────────────────────────────────────────────────────────────
         self.clf_model: lgb.Booster | None = None
         self.reg_model: lgb.Booster | None = None
         self._feature_names: List[str] = []
 
-        # ── Rolling buffer:  symbol → deque of bar dicts ─────────────────────
-        self._buffers: Dict[str, deque] = {}
+        # ── Persistent DataFrame buffers: symbol → pd.DataFrame ────────────────
+        # This prevents the expensive pd.DataFrame(list(deque)) step on every bar.
+        self._df_buffers: Dict[str, pd.DataFrame] = {}
 
         # ── Latest signal cache:  symbol → Signal ─────────────────────────────
         self._latest: Dict[str, Signal] = {}
@@ -291,20 +294,27 @@ class Engine:
         row = bar if isinstance(bar, dict) else bar.to_dict()
         sym = row.get("symbol", "UNKNOWN")
 
-        # Initialise buffer for new symbol
-        if sym not in self._buffers:
-            self._buffers[sym] = deque(maxlen=self.window)
+        # 1. Update/Append to the persistent DataFrame buffer
+        new_row_df = pd.DataFrame([row])
+        
+        if sym not in self._df_buffers:
+            self._df_buffers[sym] = new_row_df
+        else:
+            # Concatenate and maintain window size
+            self._df_buffers[sym] = pd.concat(
+                [self._df_buffers[sym], new_row_df], ignore_index=True
+            ).tail(self.window)
 
-        self._buffers[sym].append(row)
-
-        # Need at least 5 bars to compute rolling features meaningfully
-        if len(self._buffers[sym]) < 5:
+        # 2. Need enough history to compute rolling features (e.g. MA 20)
+        current_len = len(self._df_buffers[sym])
+        if current_len < 5:
             signal = self._insufficient_data_signal(row, sym)
             self._latest[sym] = signal
             return signal
 
-        buf_df = pd.DataFrame(list(self._buffers[sym]))
-        signal = self._run_pipeline(buf_df)[-1]   # latest bar's signal
+        # 3. Process the latest state
+        # Only pass the relevant slice to the pipeline
+        signal = self._run_pipeline(self._df_buffers[sym])[0] # Get latest signal
         self._latest[sym] = signal
         return signal
 
@@ -326,7 +336,7 @@ class Engine:
             "take_profit_pct": self.take_profit * 100,
             "kelly_fraction":  self.kelly_fraction,
             "max_position":    self.max_position_pct,
-            "tracked_symbols": list(self._buffers.keys()),
+            "tracked_symbols": list(self._df_buffers.keys()),
         }
 
     # ═══════════════════════════════════════════════════════════════════════════
@@ -361,29 +371,41 @@ class Engine:
     def _run_pipeline(self, df: pd.DataFrame) -> List[Signal]:
         """
         Full pipeline: feature engineering → encode → predict → gate → Signal list.
-        Works on a DataFrame of ≥1 rows (all same or mixed symbols).
+        Returns signals sorted by latest first (index 0 is newest).
         """
-        df = df.copy()
+        # 1. Engineer rolling features (only on the buffer provided)
+        df_feat = self._engineer_features(df.copy())
 
-        # 1. Engineer rolling features
-        df = self._engineer_features(df)
+        # 2. Take the LATEST bar only for inference to save time if this was a batch
+        # For single push(), df is already short.
+        latest_idx = [df_feat.index[-1]]
+        df_latest = df_feat.loc[latest_idx]
 
-        # 2. Encode symbols as one-hot dummies
-        df = self._encode_symbols(df)
-
-        # 3. Align to model's expected feature columns
-        X = self._align_features(df)
+        # 3. Encode symbols and Align
+        df_encoded = self._encode_symbols(df_latest)
+        X = self._align_features(df_encoded)
 
         # 4. Model inference
-        proba    = self.clf_model.predict(X)           # shape (N, 3)
-        pred_ret = self.reg_model.predict(X)           # shape (N,)
+        proba    = self.clf_model.predict(X) 
+        pred_ret = self.reg_model.predict(X)
 
-        # 5. Build a Signal per row
+        # 5. Build Signal
         signals = []
-        for i, (idx, row) in enumerate(df.iterrows()):
-            signals.append(
-                self._build_signal(row, proba[i], pred_ret[i])
+        for i, (idx, row) in enumerate(df_latest.iterrows()):
+            sig = self._build_signal(row, proba[i], pred_ret[i])
+            signals.append(sig)
+            
+            # --- AI Engine Log ---
+            self.engine_logger.info(
+                f"[{sig.symbol}] "
+                f"INPUT: close=₹{sig.close:.2f} rsi={row.get('rsi',0):.1f} adx={row.get('adx',0):.1f} "
+                f"OUTPUT: buy={sig.prob_buy*100:.1f}% sell={sig.prob_sell*100:.1f}% pred_ret={sig.pred_return*100:.2f}% "
+                f"DECISION: action={sig.action} executable={sig.executable} reason={sig.reason}"
             )
+            
+            # --- Live Trace (Optional: helps during debugging) ---
+            if sig.executable or sig.confidence > 0.25:
+                print(f"  [Engine] {sig.symbol} | Conf: {sig.confidence*100:.1f}% | PredRet: {sig.pred_return*100:.2f}% | -> {sig.reason}")
 
         return signals
 

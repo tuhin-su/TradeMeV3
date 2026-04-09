@@ -43,6 +43,8 @@ from utils.logger import Logger
 import os
 import threading
 import uuid
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
@@ -179,16 +181,20 @@ class FakeBroker:
         self.order_history: List[OrderRecord]   = []
         self.statements:    List[AccountStatement] = []
 
-        # Day tracking
+        # ── Day tracking ──────────────────────────────────────────────────────
         self._day_start_equity: float = initial_balance
         self._today:            str   = self._now()[:10]
+
+        # ── Background Saver ─────────────────────────────────────────────────
+        self._save_executor = ThreadPoolExecutor(max_workers=1)
+        self._save_pending  = False
 
         # ── Persist / restore ─────────────────────────────────────────────────
         os.makedirs(data_dir, exist_ok=True)
         self._restore()
 
         logger.info(
-            f"FakeBroker ready — balance: ₹{self.cash:,.2f}  "
+            f"FakeBroker ready (Fast Executor) — balance: ₹{self.cash:,.2f}  "
             f"positions: {len(self.open_positions)}  "
             f"data_dir: '{data_dir}'"
         )
@@ -537,33 +543,39 @@ class FakeBroker:
     # ═══════════════════════════════════════════════════════════════════════════
 
     def _save(self):
-        """Persist full broker state to JSON files."""
+        """Schedule a background save if not already pending."""
+        if not self._save_pending:
+            self._save_pending = True
+            self._save_executor.submit(self._do_save)
+
+    def _do_save(self):
+        """Actual disk I/O performed in a background thread."""
         try:
-            # Portfolio snapshot
-            port = {
-                "initial_balance": self.initial_balance,
-                "cash":            self.cash,
-                "realised_pnl":    self.realised_pnl,
-                "open_positions":  {
-                    sym: p.to_dict()
-                    for sym, p in self.open_positions.items()
-                },
-            }
+            with self._lock:
+                port = {
+                    "initial_balance": self.initial_balance,
+                    "cash":            self.cash,
+                    "realised_pnl":    self.realised_pnl,
+                    "day_start_equity": self._day_start_equity,
+                    "today":           self._today,
+                    "open_positions":  {
+                        sym: p.to_dict()
+                        for sym, p in self.open_positions.items()
+                    },
+                }
+                trade_log = [t.to_dict() for t in self.trade_log]
+                order_history = [o.to_dict() for o in self.order_history]
+                statements = [s.to_dict() for s in self.statements]
+
+            # Write outside the lock as much as possible, though the data is now copied
             self._write_json("portfolio.json", port)
-            self._write_json(
-                "trade_log.json",
-                [t.to_dict() for t in self.trade_log],
-            )
-            self._write_json(
-                "order_log.json",
-                [o.to_dict() for o in self.order_history],
-            )
-            self._write_json(
-                "statement.json",
-                [s.to_dict() for s in self.statements],
-            )
+            self._write_json("trade_log.json", trade_log)
+            self._write_json("order_log.json", order_history)
+            self._write_json("statement.json", statements)
         except Exception as exc:
-            logger.error(f"Save failed: {exc}")
+            logger.error(f"Background save failed: {exc}")
+        finally:
+            self._save_pending = False
 
     def _restore(self):
         """Reload broker state from JSON files if they exist."""
@@ -572,8 +584,12 @@ class FakeBroker:
             return
         try:
             port             = self._read_json("portfolio.json")
-            self.cash        = port.get("cash", self.initial_balance)
-            self.realised_pnl= port.get("realised_pnl", 0.0)
+            self.initial_balance = port.get("initial_balance", self.initial_balance)
+            self.cash           = port.get("cash", self.initial_balance)
+            self.realised_pnl   = port.get("realised_pnl", 0.0)
+            self._day_start_equity = port.get("day_start_equity", self.initial_balance)
+            self._today         = port.get("today", self._today)
+
             for sym, pd_ in port.get("open_positions", {}).items():
                 self.open_positions[sym] = Position(**pd_)
 
@@ -586,10 +602,10 @@ class FakeBroker:
             stmts = self._read_json("statement.json") or []
             self.statements = [AccountStatement(**s) for s in stmts]
 
-            logger.info(
-                f"State restored — cash=₹{self.cash:,.2f}  "
-                f"positions={len(self.open_positions)}  "
-                f"trades={len(self.trade_log)}"
+            logger.success(
+                f"[RESUMED] State restored — balance: ₹{self.cash:,.2f}  "
+                f"equity: ₹{self.equity():,.2f}  "
+                f"trades: {len(self.trade_log)}"
             )
         except Exception as exc:
             logger.error(f"Restore failed (starting fresh): {exc}")
