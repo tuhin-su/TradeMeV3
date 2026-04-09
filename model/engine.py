@@ -63,6 +63,7 @@ from utils.logger import Logger
 import numpy as np
 import pandas as pd
 import lightgbm as lgb
+import joblib
 
 warnings.filterwarnings("ignore")
 
@@ -195,6 +196,7 @@ class Engine:
         self,
         clf_path:          str   = "lgbm_highprofit_clf.txt",
         reg_path:          str   = "lgbm_highprofit_reg.txt",
+        package_path:      Optional[str] = None, # Path to a .pkg binary bundle
         known_symbols:     Optional[List[str]] = None,
         confidence_gate:   float = 0.30,
         pred_return_gate:  float = 0.010,
@@ -206,6 +208,7 @@ class Engine:
     ):
         self.clf_path         = clf_path
         self.reg_path         = reg_path
+        self.package_path     = package_path
         self.known_symbols    = known_symbols or self.DEFAULT_SYMBOLS
         self.confidence_gate  = confidence_gate
         self.pred_return_gate = pred_return_gate
@@ -229,7 +232,10 @@ class Engine:
         self._latest: Dict[str, Signal] = {}
 
         # ── Auto-load on construction ─────────────────────────────────────────
-        self._load_models()
+        if self.package_path and os.path.exists(self.package_path):
+            self._load_from_package()
+        else:
+            self._load_models()
 
     # ═══════════════════════════════════════════════════════════════════════════
     #  Public API
@@ -362,6 +368,25 @@ class Engine:
         logger.info(
             f"Engine loaded — clf: {self.clf_path} | reg: {self.reg_path} "
             f"| features: {len(self._feature_names)}"
+        )
+
+    def _load_from_package(self):
+        """Load internal state from a binary .pkg bundle."""
+        logger.info(f"Engine: Loading binary package from '{self.package_path}' ...")
+        pkg = joblib.load(self.package_path)
+        
+        self.clf_model = pkg["clf"]
+        self.reg_model = pkg["reg"]
+        
+        meta = pkg.get("metadata", {})
+        self.known_symbols = meta.get("features", {}).get("symbols", self.DEFAULT_SYMBOLS)
+        
+        # Build expected feature name list
+        sym_dummies = [f"sym_{s}" for s in self.known_symbols]
+        self._feature_names = self.BASE_FEATURES + self.EXTRA_FEATURES + sym_dummies
+        
+        logger.info(
+            f"Engine package loaded successfully | features: {len(self._feature_names)}"
         )
 
     # ═══════════════════════════════════════════════════════════════════════════
