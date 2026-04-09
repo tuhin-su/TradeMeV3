@@ -83,7 +83,7 @@ class Config:
     TAKE_PROFIT         = float(os.getenv("TAKE_PROFIT", +0.08))      # +8%  → R:R = 2.67
     CONFIDENCE_GATE     = float(os.getenv("CONFIDENCE_GATE", 0.8))       # only trade if max_prob > this
     PRED_RETURN_GATE:  float = float(os.getenv("PRED_RETURN_GATE", 0.015)) # min predicted return to enter trade
-    HOLD_BARS           = float(os.getenv("HOLD_BARS", 5))          # max bars to hold position
+    HOLD_BARS           = int(os.getenv("HOLD_BARS", 5))          # max bars to hold position
 
 # ✅ Global config instance (use everywhere)
 config = Config()
