@@ -414,8 +414,17 @@ class NSELiveFeed:
         for sym in self.symbols:
             yf_ticker = NSE_TO_YF.get(sym, sym + YF_SUFFIX)
             try:
+                # Robust Indexing: yfinance MultiIndex can be tricky if a ticker missing
+                if yf_ticker not in data.columns.levels[0] if isinstance(data.columns, pd.MultiIndex) else yf_ticker not in data.columns:
+                    continue
+                    
                 sym_raw = data[yf_ticker].copy()
                 if sym_raw.empty: continue
+                
+                # Filter broken prices (Close=0 or NaN)
+                if sym_raw['Close'].dropna().empty or sym_raw['Close'].iloc[-1] <= 0:
+                    logger.warning(f"[{sym}] Skipping bar: Data missing or Close=0")
+                    continue
                 
                 # Cleanup and Flatten Columns
                 if isinstance(sym_raw.columns, pd.MultiIndex):

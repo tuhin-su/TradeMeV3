@@ -153,8 +153,8 @@ class Executor:
         signal: Signal = self.engine.push(bar)
         self._signals_seen += 1
 
-        # Dashboard: track best current opportunity
-        if not self._best_signal or signal.confidence > self._best_signal.confidence:
+        # Dashboard: track best BUY probability (transparency for user)
+        if not self._best_signal or signal.prob_buy > self._best_signal.prob_buy:
             self._best_signal = signal
 
         # ── Step 2: Manage existing position ──────────────────────────────────
@@ -225,11 +225,11 @@ class Executor:
 
         sign = "🟢" if ret >= 0 else "🔴"
         
-        # Best opportunity info
+        # Best opportunity info (BUY centric)
         best_str = "Wait"
         if self._best_signal:
             b = self._best_signal
-            best_str = f"{b.symbol}({b.confidence*100:.0f}%)"
+            best_str = f"{b.symbol}(Buy:{b.prob_buy*100:.0f}%)"
 
         print(
             f"\r{sign}  Bar#{self._bar_count:<5}  "

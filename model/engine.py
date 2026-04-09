@@ -559,7 +559,7 @@ class Engine:
 
         # ── Gate logic + reason string ───────────────────────────────────────
         executable, reason = self._evaluate_gates(
-            action, confidence, pred_ret_f
+            action, confidence, pred_ret_f, p_buy
         )
 
         return Signal(
@@ -584,39 +584,22 @@ class Engine:
         action:     str,
         confidence: float,
         pred_ret:   float,
+        prob_buy:   float,
     ) -> tuple[bool, str]:
         """
         Apply all entry gates.  Returns (executable: bool, reason: str).
-        Currently gates are only enforced for BUY signals.
-
-        Gate hierarchy
-        ──────────────
-          1. Action must be BUY
-          2. Confidence  > confidence_gate
-          3. pred_return > pred_return_gate
+        Allow entry if Buy Probability satisfies the gate.
         """
-        if action != "BUY":
-            return False, f"action={action} (no entry on SELL/HOLD)"
+        if prob_buy < self.confidence_gate:
+            return False, f"p_buy({prob_buy*100:.1f}%) < gate({self.confidence_gate*100:.1f}%)"
 
-        fails = []
-        if confidence <= self.confidence_gate:
-            fails.append(
-                f"conf={confidence*100:.1f}% ≤ gate={self.confidence_gate*100:.0f}%"
-            )
-        if pred_ret <= self.pred_return_gate:
-            fails.append(
-                f"pred_ret={pred_ret*100:.2f}% ≤ gate={self.pred_return_gate*100:.1f}%"
-            )
+        if pred_ret < self.pred_return_gate:
+            return False, f"pred_ret({pred_ret*100:.2f}%) < gate({self.pred_return_gate*100:.2f}%)"
 
-        if fails:
-            return False, "GATE FAIL: " + " | ".join(fails)
+        if action == "SELL":
+            return False, "Model predicts SELL"
 
-        return (
-            True,
-            f"ALL GATES PASS — conf={confidence*100:.1f}% "
-            f"pred_ret={pred_ret*100:.2f}% "
-            f"kelly={self._kelly_size(confidence)*100:.1f}%",
-        )
+        return True, "Threshold entry triggered"
 
     # ═══════════════════════════════════════════════════════════════════════════
     #  Helpers
