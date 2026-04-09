@@ -218,3 +218,4 @@ features/
 *.csv
 *.txt
 *.png
+backup/

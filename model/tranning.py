@@ -1,4 +1,5 @@
-import warnings, os, time
+import warnings, os, time, tarfile, shutil
+from datetime import datetime
 warnings.filterwarnings("ignore")
 
 import numpy as np
@@ -17,10 +18,128 @@ from sklearn.preprocessing import label_binarize
 from imblearn.over_sampling import SMOTE
 from config import config
 
+def backup_existing_models():
+    """Archives current model files into a timestamped tar.xz in the backup/ folder."""
+    backup_dir = "backup"
+    if not os.path.exists(backup_dir):
+        os.makedirs(backup_dir)
+    
+    files_to_backup = [
+        "lgbm_highprofit_clf.txt",
+        "lgbm_highprofit_reg.txt",
+        "feature_importance_hp.csv",
+        "trade_log_hp.csv",
+        "highprofit_model_report.png"
+    ]
+    
+    existing_files = [f for f in files_to_backup if os.path.exists(f)]
+    if not existing_files:
+        return None
+        
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_path = f"{backup_dir}/model_backup_{ts}.tar.xz"
+    
+    with tarfile.open(backup_path, "w:xz") as tar:
+        for f in existing_files:
+            tar.add(f)
+    print(f"      [BACKUP] Old models archived: {backup_path}")
+    return backup_path
+
+def run_portfolio_simulation(df_test, y_pred, y_conf, pred_ret_te):
+    """
+    Runs the portfolio simulation logic and returns key performance metrics.
+    Extracted from the main training loop for model comparison.
+    """
+    # ─── CONFIG (Re-fetched to ensure consistency) ───
+    INITIAL_BALANCE     = config.INITIAL_BALANCE
+    MAX_POSITIONS       = config.MAX_POSITIONS
+    POSITION_PCT        = config.POSITION_PCT
+    KELLY_FRACTION      = config.KELLY_FRACTION
+    SLIPPAGE            = config.SLIPPAGE
+    BROKERAGE           = config.BROKERAGE
+    STOP_LOSS           = config.STOP_LOSS
+    TAKE_PROFIT         = config.TAKE_PROFIT
+    CONFIDENCE_GATE     = config.CONFIDENCE_GATE
+    HOLD_BARS           = config.HOLD_BARS
+
+    balance      = INITIAL_BALANCE
+    peak_balance = INITIAL_BALANCE
+    equity_curve = [balance]
+    drawdowns    = [0.0]
+    trades       = []
+    open_pos     = {}
+
+    # Map symbols from column names
+    sym_list = [c.replace("sym_","") for c in df_test.columns if c.startswith("sym_")]
+
+    def get_symbol(row_idx):
+        for s in sym_list:
+            col = f"sym_{s}"
+            if df_test.loc[row_idx, col] == 1:
+                return s
+        return "UNKNOWN"
+
+    for i in range(len(df_test) - HOLD_BARS):
+        sym        = get_symbol(i)
+        signal     = y_pred[i]
+        confidence = y_conf[i]
+        pred_r     = pred_ret_te[i]
+        price_now  = df_test.loc[i, "close"]
+        date_now   = df_test.loc[i, "datetime"]
+
+        # Close positions
+        to_close = []
+        for pos_sym, pos in open_pos.items():
+            future_idx = min(i + HOLD_BARS, len(df_test) - 1)
+            fp = df_test.loc[future_idx, "close"]
+            raw_ret = (fp - pos["entry"]) / pos["entry"]
+            actual_ret = max(STOP_LOSS, min(TAKE_PROFIT, raw_ret))
+            exit_px    = pos["entry"] * (1 + actual_ret) * (1 - SLIPPAGE - BROKERAGE)
+            pnl        = pos["shares"] * (exit_px - pos["entry"])
+            balance   += pnl
+            to_close.append(pos_sym)
+            trades.append({
+                "date": date_now, "symbol": pos_sym, "signal": "BUY",
+                "entry": pos["entry"], "exit": exit_px, "ret_pct": actual_ret * 100,
+                "pnl": pnl, "balance": balance, "confidence": pos["conf"], "pred_ret": pos["pred_ret"]
+            })
+        for s in to_close: del open_pos[s]
+
+        # Open positions
+        if (signal == 2 and confidence > CONFIDENCE_GATE and pred_r > 0.015
+                and sym not in open_pos and len(open_pos) < MAX_POSITIONS):
+            p_win, p_lose = confidence, 1 - confidence
+            b = TAKE_PROFIT / abs(STOP_LOSS)
+            kelly = max(0, (p_win * b - p_lose) / b)
+            kelly = min(kelly * KELLY_FRACTION, POSITION_PCT)
+            position_val = balance * kelly
+            entry_cost = price_now * (1 + SLIPPAGE + BROKERAGE)
+            shares = position_val / entry_cost
+            open_pos[sym] = {"entry": price_now, "shares": shares, "conf": confidence, "pred_ret": pred_r}
+
+        equity_curve.append(balance)
+        peak_balance = max(peak_balance, balance)
+        drawdowns.append((peak_balance - balance) / peak_balance)
+
+    # Final close
+    last_i = len(df_test) - 1
+    for pos_sym, pos in open_pos.items():
+        fp = df_test.loc[last_i, "close"]
+        raw_ret = (fp - pos["entry"]) / pos["entry"]
+        actual_ret = max(STOP_LOSS, min(TAKE_PROFIT, raw_ret))
+        exit_px = pos["entry"] * (1 + actual_ret) * (1 - SLIPPAGE - BROKERAGE)
+        balance += pos["shares"] * (exit_px - pos["entry"])
+
+    total_ret = (balance - INITIAL_BALANCE) / INITIAL_BALANCE * 100
+    return total_ret, np.array(equity_curve), np.array(drawdowns), pd.DataFrame(trades)
+
 def train_model():
     print("=" * 65)
     print("  HIGH-PROFIT LIGHTGBM TRADING AI  –  NSE (2001-2026)")
     print("=" * 65)
+
+    # ─── BACKUP OLD MODELS ─────────────────────────────────────────────────────
+    backup_existing_models()
 
     # ─── CONFIG ────────────────────────────────────────────────────────────────
     INITIAL_BALANCE     = config.INITIAL_BALANCE
@@ -246,111 +365,8 @@ def train_model():
 
     # ─── HIGH-PROFIT PORTFOLIO SIMULATION ──────────────────────────────────────
     print("\n[6/9] High-profit portfolio simulation …")
-
-    balance      = INITIAL_BALANCE
-    peak_balance = INITIAL_BALANCE
-    equity_curve = [balance]
-    drawdowns    = [0.0]
-    trades       = []
-    open_pos     = {}   # symbol → {entry_price, shares, entry_bar, entry_bal}
-
-    # Map test bars back to original symbol (sym_ dummies)
-    sym_list = [c.replace("sym_","") for c in sym_cols]
-
-    def get_symbol(row_idx):
-        for s in sym_list:
-            col = f"sym_{s}"
-            if col in df_test.columns and df_test.loc[row_idx, col] == 1:
-                return s
-        return "UNKNOWN"
-
-    for i in range(len(df_test) - HOLD_BARS):
-        sym        = get_symbol(i)
-        signal     = y_pred[i]
-        confidence = y_conf[i]
-        pred_r     = pred_ret_te[i]
-        price_now  = df_test.loc[i, "close"]
-        date_now   = df_test.loc[i, "datetime"]
-
-        # ── Close positions that hit SL/TP or max hold ──────────────────────
-        to_close = []
-        for pos_sym, pos in open_pos.items():
-            future_price_col = df_test.loc[i, "close"]  # same bar for simplicity
-            # Use actual future close (HOLD_BARS ahead, bounded by dataset)
-            future_idx = min(i + HOLD_BARS, len(df_test) - 1)
-            fp = df_test.loc[future_idx, "close"]
-            raw_ret = (fp - pos["entry"]) / pos["entry"]
-            # Apply SL/TP cap
-            actual_ret = max(STOP_LOSS, min(TAKE_PROFIT, raw_ret))
-            exit_px    = pos["entry"] * (1 + actual_ret) * (1 - SLIPPAGE - BROKERAGE)
-            pnl        = pos["shares"] * (exit_px - pos["entry"])
-            balance   += pnl
-            to_close.append(pos_sym)
-            trades.append({
-                "date"      : date_now,
-                "symbol"    : pos_sym,
-                "signal"    : "BUY",
-                "entry"     : pos["entry"],
-                "exit"      : exit_px,
-                "ret_pct"   : actual_ret * 100,
-                "pnl"       : pnl,
-                "balance"   : balance,
-                "confidence": pos["conf"],
-                "pred_ret"  : pos["pred_ret"],
-            })
-        for s in to_close:
-            del open_pos[s]
-
-        # ── Open new BUY position ─────────────────────────────────────────────
-        if (signal == 2
-                and confidence > CONFIDENCE_GATE
-                and pred_r > 0.015               # pred return must be > 1.5%
-                and sym not in open_pos
-                and len(open_pos) < MAX_POSITIONS):
-
-            # Fractional Kelly position sizing
-            # f* = (p*b - q) / b  where b = TP/|SL|
-            p_win  = confidence
-            p_lose = 1 - confidence
-            b      = TAKE_PROFIT / abs(STOP_LOSS)
-            kelly  = max(0, (p_win * b - p_lose) / b)
-            kelly  = min(kelly * KELLY_FRACTION, POSITION_PCT)   # cap at POSITION_PCT
-
-            position_val = balance * kelly
-            entry_cost   = price_now * (1 + SLIPPAGE + BROKERAGE)
-            shares       = position_val / entry_cost
-
-            open_pos[sym] = {
-                "entry"   : price_now,
-                "shares"  : shares,
-                "entry_bar": i,
-                "conf"    : confidence,
-                "pred_ret": pred_r,
-            }
-
-        equity_curve.append(balance)
-        peak_balance = max(peak_balance, balance)
-        drawdowns.append((peak_balance - balance) / peak_balance)
-
-    # Close any remaining positions at last bar
-    last_i = len(df_test) - 1
-    for pos_sym, pos in open_pos.items():
-        fp         = df_test.loc[last_i, "close"]
-        raw_ret    = (fp - pos["entry"]) / pos["entry"]
-        actual_ret = max(STOP_LOSS, min(TAKE_PROFIT, raw_ret))
-        exit_px    = pos["entry"] * (1 + actual_ret) * (1 - SLIPPAGE - BROKERAGE)
-        pnl        = pos["shares"] * (exit_px - pos["entry"])
-        balance   += pnl
-        trades.append({
-            "date": df_test.loc[last_i,"datetime"], "symbol": pos_sym,
-            "signal":"BUY","entry":pos["entry"],"exit":exit_px,
-            "ret_pct":actual_ret*100,"pnl":pnl,"balance":balance,
-            "confidence":pos["conf"],"pred_ret":pos["pred_ret"],
-        })
-
-    equity_curve = np.array(equity_curve)
-    drawdowns    = np.array(drawdowns)
-    trades_df    = pd.DataFrame(trades) if trades else pd.DataFrame()
+    total_ret, equity_curve, drawdowns, trades_df = run_portfolio_simulation(df_test, y_pred, y_conf, pred_ret_te)
+    balance = INITIAL_BALANCE * (1 + total_ret/100)
 
     # ─── METRICS ───────────────────────────────────────────────────────────────
     total_ret   = (balance - INITIAL_BALANCE) / INITIAL_BALANCE * 100
@@ -557,12 +573,47 @@ def train_model():
     print(f"  Chart saved → {OUT_IMG}")
 
     # ─── SAVE ARTEFACTS ────────────────────────────────────────────────────────
-    print("\n[9/9] Saving artefacts …")
-    clf_model.save_model("lgbm_highprofit_clf.txt")
-    reg_model.save_model("lgbm_highprofit_reg.txt")
-    fi.to_csv("feature_importance_hp.csv", index=False)
-    if len(trades_df):
-        trades_df.to_csv("trade_log_hp.csv", index=False)
+    print("\n[9/9] Saving artefacts & Comparing Performance …")
+    
+    # ── PERFORMANCE COMPARISON ──
+    better = True
+    if os.path.exists("lgbm_highprofit_clf.txt") and os.path.exists("lgbm_highprofit_reg.txt"):
+        print("      Loading old model for comparison …")
+        old_clf = lgb.Booster(model_file="lgbm_highprofit_clf.txt")
+        old_reg = lgb.Booster(model_file="lgbm_highprofit_reg.txt")
+        
+        # Evaluate old model on current test set
+        proba_old = old_clf.predict(X_te); y_pred_old = np.argmax(proba_old, axis=1); y_conf_old = np.max(proba_old, axis=1)
+        pred_ret_old = old_reg.predict(X_te)
+        old_acc = accuracy_score(y_te, y_pred_old)
+        old_profit, _, _, _ = run_portfolio_simulation(df_test, y_pred_old, y_conf_old, pred_ret_old)
+        
+        print(f"      OLD Model: Accuracy={old_acc:.4f}, Profit={old_profit:.2f}%")
+        print(f"      NEW Model: Accuracy={acc:.4f}, Profit={total_ret:.2f}%")
+        
+        # Selection Logic: Score = Profit * Accuracy (simple weighted comparison)
+        new_score = total_ret * acc
+        old_score = old_profit * old_acc
+        
+        if new_score <= old_score:
+            print("      [RESULT] Old model performed better. Not overwriting current files.")
+            better = False
+        else:
+            print("      [RESULT] New model is better! Overwriting current files.")
+
+    if better:
+        clf_model.save_model("lgbm_highprofit_clf.txt")
+        reg_model.save_model("lgbm_highprofit_reg.txt")
+        fi.to_csv("feature_importance_hp.csv", index=False)
+        if len(trades_df):
+            trades_df.to_csv("trade_log_hp.csv", index=False)
+    else:
+        # If new model is not better, we still want to keep the report/fi for analysis, maybe with 'new_' prefix
+        clf_model.save_model("new_lgbm_highprofit_clf.txt")
+        reg_model.save_model("new_lgbm_highprofit_reg.txt")
+        fi.to_csv("new_feature_importance_hp.csv", index=False)
+        if len(trades_df):
+            trades_df.to_csv("new_trade_log_hp.csv", index=False)
 
     # ─── LIVE INFERENCE ────────────────────────────────────────────────────────
     print("\n" + "="*65)
