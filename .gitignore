@@ -14,10 +14,8 @@ build/
 venv/
 .venv/
 
-# Models (large binaries — use MLflow / S3 in prod)
-models/*.txt
-models/*.bin
-models/*.pkg
+# Models (large binaries)
+models/
 backup/
 
 # Data
@@ -28,8 +26,9 @@ cache/
 # Logs
 logs/
 
-# Broker state
+# Broker & RabbitMQ state
 broker_data/
+rabbitmq_data/
 
 # Postgres data
 pgdata/

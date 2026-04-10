@@ -8,10 +8,10 @@ x-app-base: &app-base
     - trademe-net
   restart: unless-stopped
   volumes:
-    - app-logs:/app/logs
-    - app-exports:/app/exports
-    - app-models:/app/models
-    - app-broker:/app/broker_data
+    - ./logs:/app/logs
+    - ./exports:/app/exports
+    - ./models:/app/models
+    - ./broker_data:/app/broker_data
   depends_on:
     postgres:
       condition: service_healthy
@@ -71,7 +71,7 @@ services:
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS}
       RABBITMQ_DEFAULT_VHOST: /
     volumes:
-      - rabbitmq-data:/var/lib/rabbitmq
+      - ./rabbitmq_data:/var/lib/rabbitmq
     healthcheck:
       test: [ "CMD", "rabbitmq-diagnostics", "ping" ]
       interval: 15s
@@ -118,15 +118,10 @@ networks:
     driver: bridge
     name: trademe-net
 
-# ── Volumes ───────────────────────────────────────────────────────────────────
 volumes:
-  rabbitmq-data:
-    name: trademe-rabbitmq
-  app-logs:
-    name: trademe-logs
-  app-exports:
-    name: trademe-exports
-  app-models:
-    name: trademe-models
-  app-broker:
-    name: trademe-broker
+  pgdata:
+  rabbitmq_data:
+  logs:
+  exports:
+  models:
+  broker_data:
