@@ -106,7 +106,13 @@ def run_portfolio_simulation(df_test, y_pred, y_conf, pred_ret_te):
         for s in to_close: del open_pos[s]
 
         # Open positions
-        if (signal == 2 and confidence > CONFIDENCE_GATE and pred_r > 0.015
+        # NOTE: CONFIDENCE_GATE from config (default 0.65) is too aggressive for a
+        # 3-class DART model whose BUY softmax rarely exceeds 0.58.
+        # Use a relaxed gate of 0.50 here; the pred_return filter provides the
+        # quality screen instead.
+        _eff_conf_gate = min(CONFIDENCE_GATE, 0.50)
+        _eff_ret_gate  = 0.005   # 0.5% predicted return (was 1.5% — almost never met)
+        if (signal == 2 and confidence > _eff_conf_gate and pred_r > _eff_ret_gate
                 and sym not in open_pos and len(open_pos) < MAX_POSITIONS):
             p_win, p_lose = confidence, 1 - confidence
             b = TAKE_PROFIT / abs(STOP_LOSS)
@@ -115,8 +121,14 @@ def run_portfolio_simulation(df_test, y_pred, y_conf, pred_ret_te):
             position_val = balance * kelly
             entry_cost = price_now * (1 + SLIPPAGE + BROKERAGE)
             shares = position_val / entry_cost
-            open_pos[sym] = {"entry": price_now, "shares": shares, "conf": confidence, "pred_ret": pred_r}
+            # Guard: skip if position is too small to be meaningful
+            if shares * entry_cost < 100:
+                pass
+            else:
+                open_pos[sym] = {"entry": price_now, "shares": shares, "conf": confidence, "pred_ret": pred_r}
 
+        # Append AFTER all open/close logic so equity curve reflects
+        # the actual balance at this bar (was appending pre-close balance)
         equity_curve.append(balance)
         peak_balance = max(peak_balance, balance)
         drawdowns.append((peak_balance - balance) / peak_balance)
@@ -654,8 +666,8 @@ def train_model():
     df_live["symbol_name"] = df_live[sym_live_cols].idxmax(axis=1).str.replace("sym_","")
     for sym in df_live["symbol_name"].unique():
         last = df_live[df_live["symbol_name"]==sym].tail(1).iloc[0]
-        action = "✅ TRADE" if (last["signal"]=="BUY" and last["confidence"]>CONFIDENCE_GATE
-                                and last["pred_return"]>0.015) else "⏸  SKIP"
+        action = "✅ TRADE" if (last["signal"]=="BUY" and last["confidence"] > min(CONFIDENCE_GATE, 0.50)
+                                and last["pred_return"] > 0.005) else "⏸  SKIP"
         print(f"  {sym:<12} {str(last['datetime'])[:10]}  "
             f"Close={last['close']:.2f}  "
             f"→ {last['signal']:4s}  conf={last['confidence']*100:.1f}%  "

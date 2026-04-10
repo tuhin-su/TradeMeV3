@@ -150,7 +150,7 @@ class Executor:
         sym   = bar.get("symbol", "UNKNOWN")
         price = float(bar.get("close", 0.0))
 
-        signal: Signal = self.engine.push(bar)
+        signal: Signal = self.engine.push(bar, current_equity=self.broker.equity())
         self._signals_seen += 1
 
         if not self._best_signal or signal.prob_buy > self._best_signal.prob_buy:

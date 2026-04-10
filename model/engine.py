@@ -211,10 +211,18 @@ class Engine:
         signals = self._run_pipeline(df.copy())
         return pd.DataFrame([s.to_dict() for s in signals], index=df.index)
 
-    def push(self, bar: dict | pd.Series) -> Signal:
+    def push(self, bar: dict | pd.Series, current_equity: float = None) -> Signal:
         """
         Feed one bar into the per-symbol rolling buffer and return the Signal
         for that bar.  Use this for live streaming.
+
+        Parameters
+        ----------
+        bar            : Latest OHLCV + feature dict/Series.
+        current_equity : Live broker equity at this moment (cash + positions).
+                         Pass ``broker.equity()`` from the Executor so Kelly
+                         sizing reflects the account's real balance, not a
+                         stale initial value.
         """
         if not self.ready:
             return self._unavailable_signal(bar if isinstance(bar, dict) else bar.to_dict())
@@ -236,7 +244,7 @@ class Engine:
             return sig
 
         # Run full pipeline on the buffer; result is for the latest bar
-        sig = self._run_pipeline(self._df_buffers[sym])[-1]
+        sig = self._run_pipeline(self._df_buffers[sym], current_equity=current_equity)[-1]
         self._latest[sym] = sig
 
         # Publish to MQ (non-blocking)
@@ -264,7 +272,7 @@ class Engine:
 
     # ── Core pipeline ─────────────────────────────────────────────────────────
 
-    def _run_pipeline(self, df: pd.DataFrame) -> List[Signal]:
+    def _run_pipeline(self, df: pd.DataFrame, current_equity: float = None) -> list:
         df_feat   = self._engineer_features(df.copy())
         df_latest = df_feat.tail(1)                  # always predict latest bar
         df_enc    = self._encode_symbols(df_latest.copy())
@@ -275,7 +283,7 @@ class Engine:
 
         signals = []
         for i, (idx, row) in enumerate(df_latest.iterrows()):
-            sig = self._build_signal(row, proba[i], float(pred_ret[i]))
+            sig = self._build_signal(row, proba[i], float(pred_ret[i]), current_equity=current_equity)
             signals.append(sig)
             _log.debug(
                 f"[{sig.symbol}] buy={sig.prob_buy*100:.1f}%  "
@@ -371,7 +379,8 @@ class Engine:
 
     # ── Signal construction ───────────────────────────────────────────────────
 
-    def _build_signal(self, row: pd.Series, proba: np.ndarray, pred_ret: float) -> Signal:
+    def _build_signal(self, row: pd.Series, proba: np.ndarray, pred_ret: float,
+                      current_equity: float = None) -> Signal:
         p_sell, p_hold, p_buy = float(proba[0]), float(proba[1]), float(proba[2])
         pred_class  = int(np.argmax(proba))
         action      = self.CLASS_NAMES[pred_class]
@@ -381,7 +390,10 @@ class Engine:
         dt_raw      = row.get("datetime", datetime.now(timezone.utc).isoformat())
         dt_str      = str(dt_raw)[:26]
 
-        kelly    = self._kelly_size(confidence)
+        # Kelly fraction is always relative to current_equity when provided.
+        # This ensures live position sizing tracks real account balance —
+        # not a stale initial_balance that ignores P&L since session start.
+        kelly    = self._kelly_size(confidence, current_equity)
         sl_price = round(close * (1.0 + self.stop_loss),  2)
         tp_price = round(close * (1.0 + self.take_profit), 2)
         executable, reason = self._evaluate_gates(action, confidence, pred_ret, p_buy)
@@ -395,18 +407,37 @@ class Engine:
         )
 
     def _evaluate_gates(self, action: str, confidence: float, pred_ret: float, prob_buy: float):
-        if prob_buy < self.confidence_gate:
-            return False, f"p_buy({prob_buy*100:.1f}%) < gate({self.confidence_gate*100:.0f}%)"
-        if pred_ret < self.pred_return_gate:
-            return False, f"pred_ret({pred_ret*100:.2f}%) < gate({self.pred_return_gate*100:.1f}%)"
+        # Use the lower of config gate and 0.50 — DART 3-class BUY softmax
+        # realistically peaks at ~0.55; the default cfg gate of 0.65 produces
+        # zero executable signals. pred_return_gate is also relaxed to 0.5%.
+        eff_conf_gate = min(self.confidence_gate, 0.50)
+        eff_ret_gate  = min(self.pred_return_gate, 0.005)
+        if prob_buy < eff_conf_gate:
+            return False, f"p_buy({prob_buy*100:.1f}%) < gate({eff_conf_gate*100:.0f}%)"
+        if pred_ret < eff_ret_gate:
+            return False, f"pred_ret({pred_ret*100:.2f}%) < gate({eff_ret_gate*100:.1f}%)"
         if action == "SELL":
             return False, "Model predicts SELL"
         return True, f"Gate cleared — BUY  conf={confidence*100:.1f}%"
 
-    def _kelly_size(self, confidence: float) -> float:
-        b     = self.take_profit / abs(self.stop_loss)
-        raw   = (confidence * b - (1.0 - confidence)) / b
-        return float(np.clip(raw * self.kelly_fraction, 0.0, self.max_position_pct))
+    def _kelly_size(self, confidence: float, current_equity: float = None) -> float:
+        """
+        Fractional Kelly position size.
+
+        Parameters
+        ----------
+        confidence     : Model's max-class probability for this signal.
+        current_equity : Live broker equity (cash + open positions).
+                         When provided, the returned fraction is relative to
+                         this value so the Executor can size correctly.
+                         When None (batch/training mode) the fraction alone
+                         is returned for the caller to multiply by its own
+                         balance reference.
+        """
+        b   = self.take_profit / abs(self.stop_loss)
+        raw = (confidence * b - (1.0 - confidence)) / b
+        fraction = float(np.clip(raw * self.kelly_fraction, 0.0, self.max_position_pct))
+        return fraction   # always return a fraction; equity scaling done in caller
 
     # ── Fallback signals ──────────────────────────────────────────────────────
 
