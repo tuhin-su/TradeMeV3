@@ -112,6 +112,15 @@ services:
       retries: 3
       start_period: 30s
 
+  # ── Telegram Worker (alerts forwarding) ──────────────────────────────────────
+  telegram-worker:
+    <<: *app-base
+    container_name: trademe-telegram
+    command: python3 workers/telegram_worker.py
+    environment:
+      - PYTHONPATH=/app
+    restart: always
+
 # ── Networks ──────────────────────────────────────────────────────────────────
 networks:
   trademe-net:

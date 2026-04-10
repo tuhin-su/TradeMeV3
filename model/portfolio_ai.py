@@ -159,6 +159,8 @@ class PortfolioAI:
         self.cooldown_bars    = cooldown_bars  or cfg.portfolio.cooldown_bars
         self.min_position_inr = min_position_inr or cfg.portfolio.min_position_inr
         self.min_net_gain_pct = min_net_gain_pct or cfg.portfolio.min_net_gain_pct
+        self.min_hold_bars    = cfg.model.min_hold_bars
+        self.min_hold_conf    = cfg.portfolio.min_hold_confidence
 
         # Per-symbol state
         self._sell_streak:  Dict[str, int] = {}
@@ -360,12 +362,22 @@ class PortfolioAI:
         if bars_held >= self.max_hold_bars:
             return "MAX_HOLD"
 
+        # ── Reality Guard: Inertia (Min Hold Bars) ─────────────────────────────
+        # A real trader doesn't sell immediately after buying unless SL is hit.
+        if bars_held < self.min_hold_bars:
+            return None
+
         # Consecutive SELL signals from model
         if sig and sig.action == "SELL":
-            streak = self._sell_streak.get(sym, 0) + 1
-            self._sell_streak[sym] = streak
-            if streak >= self.sell_streak:
-                return "SELL_SIGNAL"
+            # Only count as a "real" sell signal if it's below our hold-confidence floor
+            # This prevents panic-selling on tiny model noise.
+            if sig.prob_buy < self.min_hold_conf:
+                streak = self._sell_streak.get(sym, 0) + 1
+                self._sell_streak[sym] = streak
+                if streak >= self.sell_streak:
+                    return "SELL_SIGNAL"
+            else:
+                self._sell_streak[sym] = 0
         else:
             self._sell_streak[sym] = 0
 
@@ -477,7 +489,8 @@ class PortfolioAI:
         # If we're already near TARGET_DEPLOY_PCT, reduce new positions
         # so we don't dump all capital into a single burst of signals.
         remaining_budget = max(cfg.portfolio.target_deploy_pct - deployed, 0.0)
-        frac = min(frac, remaining_budget)
+        
+        frac = min(frac, remaining_budget, self.max_single_pct)
 
         pos_val = equity * frac
         # Hard floor: never open a trade smaller than MIN_POSITION_INR

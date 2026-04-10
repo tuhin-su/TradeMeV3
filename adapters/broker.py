@@ -45,6 +45,7 @@ import os
 import threading
 import uuid
 import time
+import random
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
@@ -157,6 +158,11 @@ class FakeBroker:
     MAX_POSITIONS  = cfg.model.max_positions
     DATA_DIR       = "broker_data"
 
+    TICK_SIZE      = cfg.model.tick_size
+    LATENCY_SIM    = cfg.model.latency_sim
+    LATENCY_MIN    = cfg.model.latency_min_ms
+    LATENCY_MAX    = cfg.model.latency_max_ms
+
     def __init__(
         self,
         initial_balance: float = 100_000.0,
@@ -195,7 +201,7 @@ class FakeBroker:
         self._restore()
 
         logger.info(
-            f"FakeBroker ready (Fast Executor) — balance: ₹{self.cash:,.2f}  "
+            f"FakeBroker ready (Fast Executor) — balance: \u20b9{self.cash:,.2f}  "
             f"positions: {len(self.open_positions)}  "
             f"data_dir: '{data_dir}'"
         )
@@ -246,6 +252,9 @@ class FakeBroker:
             )
             self.order_history.append(order)
 
+            # ── Reality Guard: Simulate order transmission latency ────────────
+            self._simulate_latency()
+
             # ── Risk checks ───────────────────────────────────────────────────
             reject = self._check_buy_risk(symbol, price, kelly_fraction)
             if reject:
@@ -255,26 +264,45 @@ class FakeBroker:
                 self._save()
                 return order
 
+            # ── Reality Guard: Simulate processing drift ──────────────────────
+            # Price might move slightly while the broker processes the request
+            sim_drift = 1 + random.gauss(0, 0.0001)
+            raw_price = price * sim_drift
+
             # ── Compute fill ──────────────────────────────────────────────────
             equity       = self.equity()
             position_val = equity * kelly_fraction
-            fill_price   = price * (1 + self.slippage_pct)
+            fill_price   = self._round_to_tick(raw_price * (1 + self.slippage_pct))
             brokerage    = position_val * self.brokerage_pct
-            qty          = position_val / fill_price
+            qty          = int(position_val / fill_price) # FORCE INTEGER QTY
+
+            if qty <= 0:
+                order.status = "REJECTED"
+                order.reject_reason = "Qty rounded to zero (position too small)"
+                logger.warning(f"ORDER REJECTED [{symbol}] {order.reject_reason}")
+                return order
+
+            # Recalculate value after integer rounding
+            final_value = qty * fill_price
 
             # Deduct cash
-            total_cost        = position_val + brokerage
+            total_cost        = final_value + brokerage
+            if total_cost > self.cash:
+                order.status = "REJECTED"
+                order.reject_reason = f"Insufficient cash after qty rounding (needed \u20b9{total_cost:,.2f})"
+                return order
+
             self.cash        -= total_cost
 
             # Open position
             pos = Position(
                 symbol       = symbol,
-                qty          = qty,
+                qty          = float(qty),
                 entry_price  = fill_price,
                 entry_time   = self._now(),
-                stop_loss    = stop_loss,
-                take_profit  = take_profit,
-                entry_value  = position_val,
+                stop_loss    = self._round_to_tick(stop_loss),
+                take_profit  = self._round_to_tick(take_profit),
+                entry_value  = final_value,
                 brokerage_in = brokerage,
                 current_price= fill_price,
             )
@@ -282,16 +310,19 @@ class FakeBroker:
 
             # Finalise order record
             order.status     = "FILLED"
-            order.qty        = qty
+            order.qty        = float(qty)
             order.fill_price = fill_price
             order.fill_time  = self._now()
             order.slippage   = price * self.slippage_pct * qty
             order.brokerage  = brokerage
 
+            # ── Reality Guard: Simulate response latency ──────────────────────
+            self._simulate_latency()
+
             logger.info(
-                f"BUY FILLED  {symbol:<12}  qty={qty:.4f}  "
-                f"fill=₹{fill_price:.2f}  value=₹{position_val:,.2f}  "
-                f"brok=₹{brokerage:.2f}  cash_left=₹{self.cash:,.2f}"
+                f"BUY FILLED  {symbol:<12}  qty={qty}  "
+                f"fill=\u20b9{fill_price:.2f}  value=\u20b9{final_value:,.2f}  "
+                f"brok=\u20b9{brokerage:.2f}  cash_left=\u20b9{self.cash:,.2f}"
             )
 
             self._snapshot("TRADE")
@@ -325,6 +356,9 @@ class FakeBroker:
             )
             self.order_history.append(order)
 
+            # ── Reality Guard: Simulate latency ───────────────────────────────
+            self._simulate_latency()
+
             if symbol not in self.open_positions:
                 order.status        = "REJECTED"
                 order.reject_reason = f"No open position for {symbol}"
@@ -333,7 +367,12 @@ class FakeBroker:
                 return order
 
             pos        = self.open_positions.pop(symbol)
-            fill_price = price * (1 - self.slippage_pct)
+
+            # ── Reality Guard: Simulate drift during exit ─────────────────────
+            sim_drift = 1 + random.gauss(0, 0.0001)
+            raw_price = price * sim_drift
+
+            fill_price = self._round_to_tick(raw_price * (1 - self.slippage_pct))
             brokerage  = pos.entry_value * self.brokerage_pct
             gross_pnl  = pos.qty * (fill_price - pos.entry_price)
             net_pnl    = gross_pnl - brokerage - pos.brokerage_in
@@ -352,11 +391,14 @@ class FakeBroker:
 
             self.trade_log.append(order)
 
-            pnl_sign = "🟢" if net_pnl >= 0 else "🔴"
+            # ── Reality Guard: Simulate response latency ──────────────────────
+            self._simulate_latency()
+
+            pnl_sign = "\U0001f7e2" if net_pnl >= 0 else "\U0001f534"
             logger.info(
-                f"COVER FILLED {symbol:<12}  qty={pos.qty:.4f}  "
-                f"fill=₹{fill_price:.2f}  net_pnl={pnl_sign}₹{net_pnl:+,.2f}  "
-                f"reason={reason}  cash=₹{self.cash:,.2f}"
+                f"COVER FILLED {symbol:<12}  qty={pos.qty}  "
+                f"fill=\u20b9{fill_price:.2f}  net_pnl={pnl_sign}\u20b9{net_pnl:+,.2f}  "
+                f"reason={reason}  cash=\u20b9{self.cash:,.2f}"
             )
 
             self._snapshot("TRADE")
@@ -477,17 +519,17 @@ class FakeBroker:
         s  = self.portfolio_summary()
         eq = s["equity"]
 
-        print("\n" + "═" * 62)
-        print("  FAKE BROKER  –  PORTFOLIO SNAPSHOT")
-        print("═" * 62)
-        print(f"  Initial Balance  : ₹{s['initial_balance']:>12,.2f}")
-        print(f"  Cash Available   : ₹{s['cash']:>12,.2f}")
-        print(f"  Open Positions   : ₹{s['used_margin']:>12,.2f}")
-        print(f"  Total Equity     : ₹{eq:>12,.2f}  ({s['total_return_pct']:+.2f}%)")
-        print(f"  Unrealised P&L   : ₹{s['open_pnl']:>+12,.2f}")
-        print(f"  Realised P&L     : ₹{s['realised_pnl']:>+12,.2f}")
-        print(f"  Total P&L        : ₹{s['total_pnl']:>+12,.2f}")
-        print("─" * 62)
+        print("\n" + "\u2550" * 62)
+        print("  FAKE BROKER  \u2013  PORTFOLIO SNAPSHOT")
+        print("\u2550" * 62)
+        print(f"  Initial Balance  : \u20b9{s['initial_balance']:>12,.2f}")
+        print(f"  Cash Available   : \u20b9{s['cash']:>12,.2f}")
+        print(f"  Open Positions   : \u20b9{s['used_margin']:>12,.2f}")
+        print(f"  Total Equity     : \u20b9{eq:>12,.2f}  ({s['total_return_pct']:+.2f}%)")
+        print(f"  Unrealised P&L   : \u20b9{s['open_pnl']:>+12,.2f}")
+        print(f"  Realised P&L     : \u20b9{s['realised_pnl']:>+12,.2f}")
+        print(f"  Total P&L        : \u20b9{s['total_pnl']:>+12,.2f}")
+        print("\u2500" * 62)
         if s["open_positions"]:
             print(f"  {'Symbol':<12} {'Qty':>8} {'Entry':>8} {'LTP':>8} "
                   f"{'Unreal P&L':>12} {'SL':>8} {'TP':>8}")
@@ -500,10 +542,10 @@ class FakeBroker:
                       f"{p['stop_loss']:>8.2f} {p['take_profit']:>8.2f}")
         else:
             print("  No open positions.")
-        print("─" * 62)
+        print("\u2500" * 62)
         print(f"  Completed trades : {s['n_trades']}   "
               f"Orders placed : {s['n_orders']}")
-        print("═" * 62)
+        print("\u2550" * 62)
 
     def print_trade_report(self):
         """Pretty-print trade performance report."""
@@ -512,22 +554,22 @@ class FakeBroker:
             print(f"\n  {r['message']}")
             return
 
-        print("\n" + "═" * 62)
-        print("  FAKE BROKER  –  TRADE PERFORMANCE REPORT")
-        print("═" * 62)
+        print("\n" + "\u2550" * 62)
+        print("  FAKE BROKER  \u2013  TRADE PERFORMANCE REPORT")
+        print("\u2550" * 62)
         print(f"  Total Trades     : {r['total_trades']}")
         print(f"  Winning Trades   : {r['winning_trades']} "
               f"({r['win_rate_pct']:.1f}% win rate)")
         print(f"  Losing Trades    : {r['losing_trades']}")
-        print(f"  Gross Profit     : ₹{r['gross_profit']:>10,.2f}")
-        print(f"  Gross Loss       : ₹{r['gross_loss']:>10,.2f}")
-        print(f"  Net Realised P&L : ₹{r['net_pnl']:>+10,.2f}")
+        print(f"  Gross Profit     : \u20b9{r['gross_profit']:>10,.2f}")
+        print(f"  Gross Loss       : \u20b9{r['gross_loss']:>10,.2f}")
+        print(f"  Net Realised P&L : \u20b9{r['net_pnl']:>+10,.2f}")
         print(f"  Profit Factor    : {r['profit_factor']:.4f}")
-        print(f"  Avg Win          : ₹{r['avg_win']:>10,.2f}")
-        print(f"  Avg Loss         : ₹{r['avg_loss']:>10,.2f}")
-        print(f"  Best Trade       : ₹{r['best_trade']:>+10,.2f}")
-        print(f"  Worst Trade      : ₹{r['worst_trade']:>+10,.2f}")
-        print("─" * 62)
+        print(f"  Avg Win          : \u20b9{r['avg_win']:>10,.2f}")
+        print(f"  Avg Loss         : \u20b9{r['avg_loss']:>10,.2f}")
+        print(f"  Best Trade       : \u20b9{r['best_trade']:>+10,.2f}")
+        print(f"  Worst Trade      : \u20b9{r['worst_trade']:>+10,.2f}")
+        print("\u2500" * 62)
         if r["trades"]:
             print(f"  {'Symbol':<12} {'Side':<6} {'Qty':>8} {'Fill':>8} "
                   f"{'P&L':>10} {'Time'}")
@@ -537,7 +579,7 @@ class FakeBroker:
                 print(f"  {t['symbol']:<12} {t['side']:<6} {t['qty']:>8.2f} "
                       f"{t['fill_price']:>8.2f} "
                       f"{sign}{t['pnl']:>9,.2f}  {t['fill_time'][:19]}")
-        print("═" * 62)
+        print("\u2550" * 62)
 
     # ═══════════════════════════════════════════════════════════════════════════
     #  Persistence
@@ -604,8 +646,8 @@ class FakeBroker:
             self.statements = [AccountStatement(**s) for s in stmts]
 
             logger.success(
-                f"[RESUMED] State restored — balance: ₹{self.cash:,.2f}  "
-                f"equity: ₹{self.equity():,.2f}  "
+                f"[RESUMED] State restored \u2014 balance: \u20b9{self.cash:,.2f}  "
+                f"equity: \u20b9{self.equity():,.2f}  "
                 f"trades: {len(self.trade_log)}"
             )
         except Exception as exc:
@@ -644,9 +686,9 @@ class FakeBroker:
         with open(path) as f:
             return json.load(f)
 
-    # ═══════════════════════════════════════════════════════════════════════════
+    # \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550
     #  Risk checks
-    # ═══════════════════════════════════════════════════════════════════════════
+    # \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550
 
     def _check_buy_risk(
         self, symbol: str, price: float, kelly_fraction: float
@@ -660,14 +702,14 @@ class FakeBroker:
         pos = eq * kelly_fraction
         if pos > self.cash:
             return (
-                f"Insufficient cash ₹{self.cash:,.2f} for "
-                f"position ₹{pos:,.2f}"
+                f"Insufficient cash \u20b9{self.cash:,.2f} for "
+                f"position \u20b9{pos:,.2f}"
             )
         if pos <= 0:
             return "Position size is zero or negative"
         return None
 
-    # ── Utilities ─────────────────────────────────────────────────────────────
+    # \u2500\u2500 Utilities \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
     @staticmethod
     def _now() -> str:
         return datetime.now(timezone.utc).isoformat()
@@ -675,3 +717,15 @@ class FakeBroker:
     @staticmethod
     def _new_id() -> str:
         return "ORD-" + uuid.uuid4().hex[:8].upper()
+
+    def _round_to_tick(self, price: float) -> float:
+        """Round price to the nearest tick size (e.g. 0.05)."""
+        if not price or self.TICK_SIZE <= 0:
+            return price
+        return round(round(price / self.TICK_SIZE) * self.TICK_SIZE, 2)
+
+    def _simulate_latency(self):
+        """Sleep for a random amount of time to simulate API latency."""
+        if self.LATENCY_SIM:
+            ms = random.randint(self.LATENCY_MIN, self.LATENCY_MAX)
+            time.sleep(ms / 1000.0)

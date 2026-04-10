@@ -27,6 +27,7 @@ import pandas as pd
 
 from config import cfg
 from model.engine import Engine, Signal
+from model.portfolio_ai import PortfolioAI
 from adapters.broker import FakeBroker
 from data.feed import NSELiveFeed
 from adapters.mq import publish, Q_TRADES, Q_ALERTS, Q_ERRORS
@@ -90,6 +91,12 @@ class Executor:
         self.sell_on_signal  = sell_on_signal
         self.dashboard_every = dashboard_every
 
+        # Initialize PortfolioAI (trader brain)
+        self.portfolio_ai = PortfolioAI(
+            max_positions    = cfg.model.max_positions,
+            max_hold_bars    = self.max_hold_bars,
+        )
+
         self._bars_held:      Dict[str, int] = {}
         self._bar_count:      int            = 0
         self._signals_seen:   int            = 0
@@ -98,6 +105,8 @@ class Executor:
         self._session_start:  str            = self._now()
         self._best_signal:    Optional[Signal] = None
         self._running:        bool           = True
+        self._latest_regime:  str            = "NEUTRAL"
+        self._deployed_pct:   float          = 0.0
 
         # Graceful shutdown on SIGTERM / SIGINT
         signal.signal(signal.SIGINT,  self._handle_shutdown)
@@ -123,13 +132,20 @@ class Executor:
                                    "mode": self.feed.mode, "symbols": self.feed.symbols})
 
         try:
-            for bar in self.feed.stream():
+            for batch in self.feed.stream():
                 if not self._running:
                     break
                 t0 = time.time()
-                self._process_bar(bar)
+                self._process_cycle(batch)
                 self._bar_count += 1
                 latency_ms = (time.time() - t0) * 1000
+
+                # Observer Delay (Pacing)
+                # In replay mode, don't just blast through at CPU speed;
+                # give the human operator a moment to read the dashboard.
+                if self.feed.mode == "replay" and self.feed.replay_speed < 500:
+                    pacing = max(0.02, 1.0 / self.feed.replay_speed) # min 20ms gap
+                    time.sleep(pacing)
 
                 if self._bar_count % self.dashboard_every == 0:
                     self._dashboard(latency_ms)
@@ -144,69 +160,81 @@ class Executor:
             self._force_close_all()
             self._session_report()
 
-    # ── Bar processing ────────────────────────────────────────────────────────
+    # ── Cycle processing (Batch) ──────────────────────────────────────────────
 
-    def _process_bar(self, bar: dict):
-        sym   = bar.get("symbol", "UNKNOWN")
-        price = float(bar.get("close", 0.0))
+    def _process_cycle(self, bars: Dict[str, dict]):
+        """
+        Process a full bar-cycle (all symbols at the same timestamp).
+        """
+        current_equity = self.broker.equity()
+        current_cash   = self.broker.cash
 
-        signal: Signal = self.engine.push(bar, current_equity=self.broker.equity())
-        self._signals_seen += 1
+        # 1. Collect signals for every symbol in this batch
+        signals: Dict[str, Signal] = {}
+        for sym, bar in bars.items():
+            sig = self.engine.push(bar, current_equity=current_equity)
+            signals[sym] = sig
+            self._signals_seen += 1
 
-        if not self._best_signal or signal.prob_buy > self._best_signal.prob_buy:
-            self._best_signal = signal
+            if not self._best_signal or sig.prob_buy > self._best_signal.prob_buy:
+                self._best_signal = sig
 
-        # ── Manage existing position ──────────────────────────────────────────
-        if sym in self.broker.open_positions:
-            self._bars_held[sym] = self._bars_held.get(sym, 0) + 1
-            self.broker.mark_to_market({sym: price})
+        # 2. Get portfolio-level decision
+        decision = self.portfolio_ai.decide(
+            signals        = signals,
+            bars           = bars,
+            open_positions = self.broker.open_positions,
+            bars_held      = self._bars_held,
+            current_equity = current_equity,
+            cash           = current_cash,
+        )
 
-            trigger = self.broker.check_sl_tp(sym, price)
-            if trigger:
-                _log.info(f"[{sym}] {trigger} @ ₹{price:.2f}")
-                order = self.broker.place_cover(sym, price, reason=trigger)
-                self._bars_held.pop(sym, None)
-                self._sells_executed += 1
-                self._publish_trade(order, sym, trigger)
-                return
+        self._latest_regime = decision.regime
+        self._deployed_pct  = decision.deployed
 
-            if self._bars_held.get(sym, 0) >= self.max_hold_bars:
-                _log.info(f"[{sym}] MAX_HOLD reached")
-                order = self.broker.place_cover(sym, price, reason="MAX_HOLD")
-                self._bars_held.pop(sym, None)
-                self._sells_executed += 1
-                self._publish_trade(order, sym, "MAX_HOLD")
-                return
+        # 3. Execute SELLs
+        for sell in decision.sells:
+            sym   = sell.symbol
+            bar   = bars.get(sym, {})
+            price = float(bar.get("close", 0.0))
+            if not price and sym in self.broker.open_positions:
+                price = self.broker.open_positions[sym].current_price
 
-            if self.sell_on_signal and signal.action == "SELL":
-                _log.info(f"[{sym}] SELL signal")
-                order = self.broker.place_cover(sym, price, reason="SELL_SIGNAL")
-                self._bars_held.pop(sym, None)
-                self._sells_executed += 1
-                self._publish_trade(order, sym, "SELL_SIGNAL")
-                return
+            _log.info(f"[{sym}] SELL {sell.reason} @ ₹{price:.2f}")
+            order = self.broker.place_cover(sym, price, reason=sell.reason)
+            self._bars_held.pop(sym, None)
+            self._sells_executed += 1
+            self._publish_trade(order, sym, sell.reason)
 
-        # ── Open new position ─────────────────────────────────────────────────
-        elif signal.executable:
+        # 4. Update MTM for remaining holds
+        remaining_holds = {sym: float(bars[sym]["close"]) for sym in decision.holds if sym in bars}
+        if remaining_holds:
+            self.broker.mark_to_market(remaining_holds)
+            for sym in remaining_holds:
+                self._bars_held[sym] = self._bars_held.get(sym, 0) + 1
+
+        # 5. Execute BUYs
+        for buy in decision.buys:
+            sym   = buy.symbol
+            price = buy.price
             _log.info(
-                f"[{sym}] BUY  conf={signal.confidence*100:.1f}%  "
-                f"ret={signal.pred_return*100:.2f}%  kelly={signal.kelly_fraction*100:.1f}%  "
-                f"₹{price:.2f}"
+                f"[{sym}] BUY score={buy.score:.3f} conf={buy.confidence*100:.0f}% "
+                f"qty={buy.qty:.1f} ₹{price:.2f}"
             )
             order = self.broker.place_buy(
                 symbol         = sym,
                 price          = price,
-                kelly_fraction = signal.kelly_fraction,
-                stop_loss      = signal.suggested_sl,
-                take_profit    = signal.suggested_tp,
-                confidence     = signal.confidence,
-                pred_return    = signal.pred_return,
+                kelly_fraction = buy.kelly_frac,
+                stop_loss      = buy.suggested_sl,
+                take_profit    = buy.suggested_tp,
+                confidence     = buy.confidence,
+                pred_return    = buy.pred_return,
             )
             if order.status == "FILLED":
                 self._bars_held[sym] = 0
                 self._buys_executed += 1
                 self._publish_trade(order, sym, "BUY_FILLED")
-                self._telegram_alert(f"🟢 BUY {sym} @ ₹{price:.2f}  conf={signal.confidence*100:.0f}%")
+                self._telegram_alert(f"🟢 BUY {sym} @ ₹{price:.2f} score={buy.score:.3f}")
             else:
                 _log.warning(f"[{sym}] BUY rejected: {order.reject_reason}")
 
@@ -221,11 +249,13 @@ class Executor:
         if self._best_signal:
             b    = self._best_signal
             best = f"{b.symbol}({b.prob_buy*100:.0f}%)"
+        reg_icon = {"BULL": "🟢", "NEUTRAL": "🟡", "BEAR": "🔴"}.get(self._latest_regime, "⚪")
         print(
-            f"\r{sign}  Bar#{self._bar_count:<5}  "
-            f"Equity=₹{eq:>10,.0f} ({ret:+.2f}%)  "
-            f"Pos={n_pos}  Best={best:<14}  "
-            f"AI={latency_ms:.0f}ms",
+            f"\r{reg_icon} Bar#{self._bar_count:<4}  "
+            f"Eq:₹{eq:>9,.0f} ({ret:+.2f}%)  "
+            f"Dep:{self._deployed_pct:>4.1%}  "
+            f"Pos:{n_pos}  Best:{best:<12}  "
+            f"{latency_ms:.0f}ms",
             end="", flush=True,
         )
 

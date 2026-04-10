@@ -30,10 +30,13 @@ from utils.logger import Logger
 import time
 import warnings
 from datetime import datetime, timezone, timedelta
+import pytz
 from typing import Dict, List, Optional, Iterator
 
 import numpy as np
 import pandas as pd
+
+from config import cfg
 
 warnings.filterwarnings("ignore")
 logger = Logger("NSELiveFeed")
@@ -267,6 +270,7 @@ class NSELiveFeed:
         history_bars:  int       = 60,
         replay_csv:    str       = "data_sheet.csv",
         replay_speed:  float     = 1.0,
+        granularity:   str       = None,
     ):
         self.symbols      = symbols or list(NSE_TO_YF.keys())
         self.mode         = mode.lower()
@@ -274,6 +278,12 @@ class NSELiveFeed:
         self.history_bars = history_bars
         self.replay_csv   = replay_csv
         self.replay_speed = replay_speed
+        self.granularity  = granularity or cfg.app.bar_granularity
+        
+        # Market Hours
+        self.market_tz    = pytz.timezone(cfg.app.market_timezone)
+        self.mkt_open_raw  = cfg.app.market_open
+        self.mkt_close_raw = cfg.app.market_close
 
         # Per-symbol OHLCV history (rolling buffer for indicator computation)
         self._history: Dict[str, pd.DataFrame] = {}
@@ -297,16 +307,57 @@ class NSELiveFeed:
         else:
             raise RuntimeError("Use stream() in replay mode.")
 
-    def stream(self) -> Iterator[dict]:
+    def stream(self) -> Iterator[Dict[str, dict]]:
         """
-        Yield bar dicts one at a time.
-        In live mode: yields all symbols' bars then sleeps `interval` seconds.
-        In replay mode: yields historical bars at `replay_speed` bars/second.
+        Yield bar batches (all symbols for a given time) indefinitely.
+        Returns Iterator[{symbol: bar_dict}].
         """
         if self.mode == "replay":
             yield from self._replay_stream()
         else:
+            # 1. Wait for market to open if it's too early
+            self._wait_for_market_open()
+            # 2. Start live feed
             yield from self._live_stream()
+
+    def is_market_open(self) -> bool:
+        """Check if current IST time is within configured market hours."""
+        now_ist = datetime.now(self.market_tz)
+        
+        # Check weekends
+        if now_ist.weekday() >= 5: # Saturday=5, Sunday=6
+            return False
+
+        # Parse times
+        oh, om = map(int, self.mkt_open_raw.split(":"))
+        ch, cm = map(int, self.mkt_close_raw.split(":"))
+
+        open_time  = now_ist.replace(hour=oh, minute=om, second=0, microsecond=0)
+        close_time = now_ist.replace(hour=ch, minute=cm, second=0, microsecond=0)
+
+        return open_time <= now_ist <= close_time
+
+    def _wait_for_market_open(self):
+        """Block until market opens if currently before hours."""
+        while not self.is_market_open():
+            now_ist = datetime.now(self.market_tz)
+            if now_ist.weekday() >= 5:
+                logger.info("Market is closed (Weekend). Standing by ...")
+                time.sleep(3600) # Sleep 1 hour
+                continue
+
+            # If it's after hours for today, we might want to wait for tomorrow.
+            # But the user asked to "just stop it" when market closes.
+            # So if we are currently AFTER close_time, we should NOT wait, just return.
+            ch, cm = map(int, self.mkt_close_raw.split(":"))
+            close_time = now_ist.replace(hour=ch, minute=cm, second=0, microsecond=0)
+            
+            if now_ist > close_time:
+                logger.warning("Market is already closed for today. Exiting.")
+                return 
+
+            logger.info(f"Market is closed. Waiting for open ({self.mkt_open_raw} IST) ...")
+            time.sleep(60)
 
     # ── Live mode ─────────────────────────────────────────────────────────────
 
@@ -322,7 +373,7 @@ class NSELiveFeed:
         nifty_hist = None
         try:
             nifty_hist = yf.download(
-                NIFTY_TICKER, period="6mo", interval="1d",
+                NIFTY_TICKER, period="6mo", interval=self.granularity,
                 progress=False, auto_adjust=True
             )
             if not nifty_hist.empty:
@@ -334,7 +385,7 @@ class NSELiveFeed:
             yf_ticker = NSE_TO_YF.get(sym, sym + YF_SUFFIX)
             try:
                 raw = yf.download(
-                    yf_ticker, period="6mo", interval="1d",
+                    yf_ticker, period="6mo", interval=self.granularity,
                     progress=False, auto_adjust=True
                 )
                 if raw.empty:
@@ -392,7 +443,8 @@ class NSELiveFeed:
         try:
             # 2. Batch download (1 month lookback to stabilize indicators)
             data = yf.download(
-                all_tickers, period="1mo", interval="1d",
+                all_tickers, period="5d" if "m" in self.granularity else "1mo", 
+                interval=self.granularity,
                 group_by="ticker", progress=False, auto_adjust=True
             )
             fetch_time = time.time() - t0
@@ -478,10 +530,15 @@ class NSELiveFeed:
             f"interval: {self.interval}s"
         )
         while True:
+            # Reality Guard: Market Hours
+            if not self.is_market_open():
+                logger.warning(f"Market Closed (Time: {datetime.now(self.market_tz).strftime('%H:%M')} IST). Shutting down feed.")
+                break
+
             bars = self._fetch_live_bars()
-            for sym, bar in bars.items():
-                if bar is not None:
-                    yield bar
+            valid_bars = {s: b for s, b in bars.items() if b is not None}
+            if valid_bars:
+                yield valid_bars
             logger.info(f"Sleeping {self.interval}s …")
             time.sleep(self.interval)
 
@@ -507,32 +564,38 @@ class NSELiveFeed:
         total = len(df_all)
         logger.info(f"  {total:,} bars to replay across {df_all['symbol'].nunique()} symbols")
 
+        # Group by timestamp for batch yielding
+        grouped = df_all.groupby("datetime")
         sleep_time = 1.0 / max(self.replay_speed, 0.001)
 
-        for i, (_, row) in enumerate(df_all.iterrows()):
-            sym = row["symbol"]
+        for dt, group in grouped:
+            batch = {}
+            for _, row in group.iterrows():
+                sym = row["symbol"]
 
-            # Maintain per-symbol rolling buffer
-            if sym not in self._history:
-                self._history[sym] = pd.DataFrame()
+                # Maintain per-symbol rolling buffer
+                if sym not in self._history:
+                    self._history[sym] = pd.DataFrame()
 
-            new_row = pd.DataFrame([row.to_dict()])
-            self._history[sym] = pd.concat(
-                [self._history[sym], new_row], ignore_index=True
-            ).tail(self.history_bars + 10)
+                new_row = pd.DataFrame([row.to_dict()])
+                self._history[sym] = pd.concat(
+                    [self._history[sym], new_row], ignore_index=True
+                ).tail(self.history_bars + 10)
 
-            # Recompute indicators on the buffer
-            buf = self._history[sym].copy()
-            buf = _build_indicators(buf)
-            self._history[sym] = buf
+                # Recompute indicators on the buffer
+                buf = self._history[sym].copy()
+                buf = _build_indicators(buf)
+                self._history[sym] = buf
 
-            # Latest bar
-            bar = buf.iloc[-1].to_dict()
-            bar["symbol"] = sym
+                # Latest bar
+                bar = buf.iloc[-1].to_dict()
+                bar["symbol"] = sym
+                batch[sym] = bar
 
-            yield bar
+            if batch:
+                yield batch
 
-            if self.replay_speed < 1000:    # no sleep for benchmark mode
+            if self.replay_speed < 1000:
                 time.sleep(sleep_time)
 
     # ── Utility ───────────────────────────────────────────────────────────────

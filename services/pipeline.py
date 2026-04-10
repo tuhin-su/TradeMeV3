@@ -38,11 +38,65 @@ def _seconds_until(hour: int, minute: int) -> float:
 
 # ── Pipeline execution ────────────────────────────────────────────────────────
 
+import os
+import tarfile
+from adapters.telegram import get_telegram
+from adapters.broker import FakeBroker
+
+def _send_session_report():
+    """Archive logs, export models, and send a summary to Telegram before training."""
+    try:
+        tg = get_telegram()
+        _log.info("Generating pre-run session report ...")
+
+        # 1. P&L Summary from Broker
+        broker = FakeBroker()
+        summary = broker.portfolio_summary()
+        report  = broker.trade_report()
+        
+        msg = (
+            "📊 *DAILY SESSION REPORT*\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"💰 *Equity*: ₹{summary['equity']:,.2f}\n"
+            f"📈 *Total P&L*: ₹{summary['total_pnl']:+,.2f} ({summary['total_return_pct']:+.2f}%)\n"
+            f"📦 *Positions*: {summary['n_open_positions']}\n"
+            f"🔄 *Total Trades*: {summary['n_trades']}\n"
+            f"🎯 *Win Rate*: {report.get('win_rate_pct', 0):.1f}%\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "📦 _Archiving logs and models ..._"
+        )
+        tg.send_message(msg)
+
+        # 2. Archive Logs
+        log_archive = f"reports/logs_{datetime.now().strftime('%Y%m%d')}.tar.xz"
+        os.makedirs("reports", exist_ok=True)
+        
+        with tarfile.open(log_archive, "w:xz") as tar:
+            if os.path.exists("logs"):
+                tar.add("logs", arcname="logs")
+        
+        tg.send_document(log_archive, caption="📁 Daily Logs Archive (XZ)")
+
+        # 3. Send Models
+        if os.path.exists(cfg.app.clf_model_path):
+            tg.send_document(cfg.app.clf_model_path, caption="🤖 Classifier Model (LGBM)")
+        if os.path.exists(cfg.app.reg_model_path):
+            tg.send_document(cfg.app.reg_model_path, caption="📈 Regressor Model (LGBM)")
+
+        _log.success("Session report sent to Telegram")
+
+    except Exception as exc:
+        _log.error(f"Failed to generate session report: {exc}")
+
+
 def run_pipeline():
     ts = datetime.now().isoformat()
     _log.info("Pipeline starting …")
 
     try:
+        # Pre-start reporting
+        _send_session_report()
+
         publish("pipeline.start", {"event": "pipeline_start", "ts": ts})
 
         _log.info("Step 1/3 — Data collection (backfill)")

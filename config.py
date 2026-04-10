@@ -91,6 +91,10 @@ class AppConfig:
     ai_device: str = field(default_factory=lambda: os.getenv("AI_DEVICE", "cpu"))
     ai_tree_method: str = field(default_factory=lambda: os.getenv("AI_TREE_METHOD", "hist"))
     health_port: int = field(default_factory=lambda: int(os.getenv("HEALTH_PORT", "8080")))
+    bar_granularity: str = field(default_factory=lambda: os.getenv("BAR_GRANULARITY", "5m"))
+    market_open: str = field(default_factory=lambda: os.getenv("MARKET_OPEN", "09:15"))
+    market_close: str = field(default_factory=lambda: os.getenv("MARKET_CLOSE", "15:30"))
+    market_timezone: str = field(default_factory=lambda: os.getenv("MARKET_TIMEZONE", "Asia/Kolkata"))
 
     # Model file paths
     clf_model_path: str = field(
@@ -147,7 +151,14 @@ class ModelConfig:
     pred_return_gate: float = field(
         default_factory=lambda: float(os.getenv("PRED_RETURN_GATE", "0.015"))
     )
-    hold_bars: int = field(default_factory=lambda: int(os.getenv("HOLD_BARS", "5")))
+    hold_bars: int = field(default_factory=lambda: int(os.getenv("HOLD_BARS", "60")))
+    min_hold_bars: int = field(default_factory=lambda: int(os.getenv("MIN_HOLD_BARS", "5")))
+
+    # Hardening / Realism
+    latency_sim: bool = field(default_factory=lambda: _bool(os.getenv("LATENCY_SIM"), True))
+    latency_min_ms: int = field(default_factory=lambda: int(os.getenv("LATENCY_MIN_MS", "50")))
+    latency_max_ms: int = field(default_factory=lambda: int(os.getenv("LATENCY_MAX_MS", "300")))
+    tick_size: float = field(default_factory=lambda: float(os.getenv("TICK_SIZE", "0.05")))
 
 
 @dataclass(frozen=True)
@@ -187,6 +198,9 @@ class PortfolioConfig:
         default_factory=lambda: float(os.getenv("PORTFOLIO_BROKERAGE_ROUNDTRIP", "0.001"))
     )
     sell_signal_streak: int = field(default_factory=lambda: int(os.getenv("PORTFOLIO_SELL_SIGNAL_STREAK", "2")))
+    min_hold_confidence: float = field(
+        default_factory=lambda: float(os.getenv("PORTFOLIO_MIN_HOLD_CONFIDENCE", "0.45"))
+    )
 
     rsi_overbought: float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_RSI_OVERBOUGHT", "70.0")))
     rsi_oversold: float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_RSI_OVERSOLD", "35.0")))
