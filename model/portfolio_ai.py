@@ -65,25 +65,7 @@ from utils.logger import Logger
 
 _log = Logger("PortfolioAI")
 
-# ─── Scoring weights ──────────────────────────────────────────────────────────
-W_CONF   = 0.30   # model BUY probability
-W_RET    = 0.25   # predicted return (normalised to 5%)
-W_MTF    = 0.10   # multi-timeframe alignment
-W_MOM    = 0.15   # 5-bar momentum (normalised to 3%)
-W_VOL    = 0.10   # volume expansion (vol_trend)
-W_RSID   = 0.05   # RSI not overbought
-W_RISK   = 0.05   # volatility penalty (subtracted)
-
-# ─── Regime thresholds ────────────────────────────────────────────────────────
-BULL_NIFTY_THRESHOLD   =  0.002   # >+0.2% nifty_return  → BULL
-BEAR_NIFTY_THRESHOLD   = -0.003   # < -0.3% nifty_return → BEAR
-BULL_ADX_MIN           = 20.0     # ADX > 20 confirms trend
-MAX_DEPLOY_PCT         = 0.90     # never deploy > 90% of equity
-MAX_SINGLE_STOCK_PCT   = 0.25     # single stock cap: 25% of equity
-MIN_BUY_SCORE          = 0.35     # minimum composite score to enter
-SELL_SIGNAL_STREAK     = 2        # consecutive SELL signals before exit
-RSI_OVERBOUGHT         = 70.0     # RSI above this → penalise
-RSI_OVERSOLD           = 35.0     # RSI below this → slight bonus
+# ── Decision Constants are now in config.py (cfg.portfolio) ───────────────
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -160,20 +142,28 @@ class PortfolioAI:
         self,
         max_positions:    int   = None,
         max_hold_bars:    int   = None,
-        max_deploy_pct:   float = MAX_DEPLOY_PCT,
-        max_single_pct:   float = MAX_SINGLE_STOCK_PCT,
-        min_buy_score:    float = MIN_BUY_SCORE,
-        sell_streak:      int   = SELL_SIGNAL_STREAK,
+        max_deploy_pct:   float = None,
+        max_single_pct:   float = None,
+        min_buy_score:    float = None,
+        sell_streak:      int   = None,
+        cooldown_bars:    int   = None,
+        min_position_inr: float = None,
+        min_net_gain_pct: float = None,
     ):
-        self.max_positions  = max_positions  or cfg.model.max_positions
-        self.max_hold_bars  = max_hold_bars  or cfg.model.hold_bars
-        self.max_deploy_pct = max_deploy_pct
-        self.max_single_pct = max_single_pct
-        self.min_buy_score  = min_buy_score
-        self.sell_streak    = sell_streak
+        self.max_positions    = max_positions  or cfg.model.max_positions
+        self.max_hold_bars    = max_hold_bars  or cfg.model.hold_bars
+        self.max_deploy_pct   = max_deploy_pct or cfg.portfolio.max_deploy_pct
+        self.max_single_pct   = max_single_pct or cfg.portfolio.max_single_stock_pct
+        self.min_buy_score    = min_buy_score  or cfg.portfolio.min_buy_score
+        self.sell_streak      = sell_streak    or cfg.portfolio.sell_signal_streak
+        self.cooldown_bars    = cooldown_bars  or cfg.portfolio.cooldown_bars
+        self.min_position_inr = min_position_inr or cfg.portfolio.min_position_inr
+        self.min_net_gain_pct = min_net_gain_pct or cfg.portfolio.min_net_gain_pct
 
-        # Track consecutive SELL signals per symbol
-        self._sell_streak: Dict[str, int] = {}
+        # Per-symbol state
+        self._sell_streak:  Dict[str, int] = {}
+        self._cooldown:     Dict[str, int] = {}   # bars remaining before re-entry allowed
+        self._global_bar:   int            = 0    # total bars processed (for cooldown countdown)
 
     # ── Main entry point ──────────────────────────────────────────────────────
 
@@ -198,6 +188,15 @@ class PortfolioAI:
         current_equity : broker.equity() at this moment.
         cash           : broker.cash at this moment.
         """
+        self._global_bar += 1
+
+        # ── Tick cooldowns (decrement every bar cycle) ────────────────────────
+        for sym in list(self._cooldown.keys()):
+            self._cooldown[sym] -= 1
+            if self._cooldown[sym] <= 0:
+                del self._cooldown[sym]
+                _log.debug(f"[COOLDOWN] {sym} cooldown expired — re-entry allowed")
+
         decision = PortfolioDecision()
         decision.cash_available = cash
         decision.deployed = self._deployed_pct(open_positions, current_equity)
@@ -221,8 +220,11 @@ class PortfolioAI:
                     reason  = sell_reason,
                     urgency = "IMMEDIATE" if sell_reason in ("SL_HIT", "TP_HIT") else "NEXT_BAR",
                 ))
+                # Set cooldown so we don't re-enter this symbol immediately
+                self._cooldown[sym] = self.cooldown_bars
                 _log.info(f"[SELL] {sym}  reason={sell_reason}  price=₹{price:.2f}  "
-                          f"unreal={pos.unrealised_pct*100:.2f}%")
+                          f"unreal={pos.unrealised_pct*100:.2f}%  "
+                          f"cooldown={self.cooldown_bars} bars")
             else:
                 decision.holds.append(sym)
 
@@ -243,6 +245,22 @@ class PortfolioAI:
 
             if not sig.executable:
                 decision.skipped.append(sym)
+                continue
+
+            # ── Cooldown gate: don't re-enter too soon after exit ─────────────
+            if sym in self._cooldown:
+                decision.skipped.append(sym)
+                _log.debug(f"[SKIP] {sym}  cooldown={self._cooldown[sym]} bars remaining")
+                continue
+
+            # ── Net-gain gate: skip if expected profit < round-trip costs ─────
+            net_expected = sig.pred_return - cfg.portfolio.brokerage_roundtrip
+            if net_expected < self.min_net_gain_pct:
+                decision.skipped.append(sym)
+                _log.debug(
+                    f"[SKIP] {sym}  net_gain={net_expected*100:.2f}% < "
+                    f"min={self.min_net_gain_pct*100:.1f}% (pred={sig.pred_return*100:.2f}%)"
+                )
                 continue
 
             score, breakdown = self._score_candidate(sig, bar)
@@ -283,7 +301,15 @@ class PortfolioAI:
         # ── 4. Rank candidates, respect position & capital limits ─────────────
         candidates.sort(key=lambda x: x[0], reverse=True)
 
-        slots_free    = self.max_positions - len(open_positions) + len(decision.sells)
+        # Under-utilization warning: if deployed < 30% and there are candidates,
+        # log it so operator can tune thresholds
+        if decision.deployed < 0.30 and candidates:
+            _log.info(
+                f"[UTIL] Deployed={decision.deployed:.1%} < 30% with "
+                f"{len(candidates)} candidates — consider lowering min_buy_score"
+            )
+
+        slots_free     = self.max_positions - len(open_positions) + len(decision.sells)
         cash_remaining = cash
         deployed_now   = decision.deployed
 
@@ -378,25 +404,25 @@ class PortfolioAI:
 
         # Component 6: RSI not overbought
         rsi    = float(bar.get("rsi", 50))
-        if rsi >= RSI_OVERBOUGHT:
+        if rsi >= cfg.portfolio.rsi_overbought:
             s_rsi = 0.0
-        elif rsi <= RSI_OVERSOLD:
+        elif rsi <= cfg.portfolio.rsi_oversold:
             s_rsi = 1.0   # oversold → attractive entry
         else:
-            s_rsi = 1.0 - (rsi - RSI_OVERSOLD) / (RSI_OVERBOUGHT - RSI_OVERSOLD)
+            s_rsi = 1.0 - (rsi - cfg.portfolio.rsi_oversold) / (cfg.portfolio.rsi_overbought - cfg.portfolio.rsi_oversold)
 
         # Component 7: volatility penalty (high vol = higher risk)
         vol20  = float(bar.get("volatility_20", 0.01))
         s_risk = min(vol20 / 0.04, 1.0)   # normalised: 4% daily vol = max penalty
 
         score = (
-              W_CONF * s_conf
-            + W_RET  * s_ret
-            + W_MTF  * s_mtf
-            + W_MOM  * s_mom
-            + W_VOL  * s_vol
-            + W_RSID * s_rsi
-            - W_RISK * s_risk
+              cfg.portfolio.w_conf * s_conf
+            + cfg.portfolio.w_ret  * s_ret
+            + cfg.portfolio.w_mtf  * s_mtf
+            + cfg.portfolio.w_mom  * s_mom
+            + cfg.portfolio.w_vol  * s_vol
+            + cfg.portfolio.w_rsid * s_rsi
+            - cfg.portfolio.w_risk * s_risk
         )
         score = float(np.clip(score, 0.0, 1.0))
 
@@ -432,21 +458,35 @@ class PortfolioAI:
         if price <= 0:
             return 0.0, 0.0, 0.0
 
-        # Base Kelly from engine (already accounts for confidence and R:R)
+        # ── Conviction-scaled Kelly ───────────────────────────────────────────
+        # Map score linearly between two bands:
+        #   LOW_CONVICTION_SCORE (cfg.portfolio.low_conviction_score) → 50% of Kelly
+        #   HIGH_CONVICTION_SCORE (cfg.portfolio.high_conviction_score) → 100% of Kelly
+        #   Above HIGH_CONVICTION → up to 120% of Kelly (capped by max_single_pct)
         base_frac = sig.kelly_fraction
+        score_range = cfg.portfolio.high_conviction_score - cfg.portfolio.low_conviction_score
+        if score >= cfg.portfolio.high_conviction_score:
+            scale = 1.0 + (score - cfg.portfolio.high_conviction_score) / (1.0 - cfg.portfolio.high_conviction_score) * 0.20
+        else:
+            scale = 0.50 + (score - cfg.portfolio.low_conviction_score) / score_range * 0.50
+        scale = float(np.clip(scale, 0.50, 1.20))
 
-        # Score-scaled fraction: better signals get proportionally more capital
-        # score=0.35 → 0.70× base | score=0.70 → 1.00× base | score=1.0 → 1.20× base
-        scale     = 0.70 + (score - self.min_buy_score) / (1.0 - self.min_buy_score) * 0.50
-        frac      = base_frac * scale
+        frac = float(np.clip(base_frac * scale, 0.0, self.max_single_pct))
 
-        # Hard caps
-        frac = min(frac, self.max_single_pct)
-        frac = max(frac, 0.0)
+        # ── Target utilization cap ────────────────────────────────────────────
+        # If we're already near TARGET_DEPLOY_PCT, reduce new positions
+        # so we don't dump all capital into a single burst of signals.
+        remaining_budget = max(cfg.portfolio.target_deploy_pct - deployed, 0.0)
+        frac = min(frac, remaining_budget)
 
-        pos_val  = equity * frac
-        pos_val  = min(pos_val, cash * 0.99)    # never spend last rupee on brokerage
-        if pos_val < 500:
+        pos_val = equity * frac
+        # Hard floor: never open a trade smaller than MIN_POSITION_INR
+        if pos_val < self.min_position_inr:
+            return 0.0, 0.0, 0.0
+
+        # Never spend more than available cash (leave 0.2% buffer for brokerage)
+        pos_val = min(pos_val, cash * 0.998)
+        if pos_val < self.min_position_inr:
             return 0.0, 0.0, 0.0
 
         qty = pos_val / price
@@ -480,9 +520,9 @@ class PortfolioAI:
         bull_breadth = n_buy  / n_total   # % stocks with BUY signal
         bear_breadth = n_sell / n_total   # % stocks with SELL signal
 
-        if avg_nifty >= BULL_NIFTY_THRESHOLD and avg_adx >= BULL_ADX_MIN and bull_breadth >= 0.4:
+        if avg_nifty >= cfg.portfolio.bull_nifty_threshold and avg_adx >= cfg.portfolio.bull_adx_min and bull_breadth >= 0.4:
             return "BULL"
-        if avg_nifty <= BEAR_NIFTY_THRESHOLD or bear_breadth >= 0.5:
+        if avg_nifty <= cfg.portfolio.bear_nifty_threshold or bear_breadth >= 0.5:
             return "BEAR"
         return "NEUTRAL"
 
@@ -495,9 +535,13 @@ class PortfolioAI:
         return mv / equity
 
     def _summarise(self, d: PortfolioDecision, equity: float, cash: float) -> str:
+        cooldown_info = (
+            "  Cooldown: " + " ".join(f"{s}({n}b)" for s, n in self._cooldown.items())
+            if self._cooldown else ""
+        )
         lines = [
             f"Regime={d.regime}  Deployed={d.deployed:.1%}  "
-            f"Cash=₹{cash:,.0f}  Equity=₹{equity:,.0f}",
+            f"Cash=₹{cash:,.0f}  Equity=₹{equity:,.0f}{cooldown_info}",
         ]
         if d.buys:
             lines.append(f"BUY ({len(d.buys)}): " + "  ".join(

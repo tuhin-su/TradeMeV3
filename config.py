@@ -151,6 +151,54 @@ class ModelConfig:
 
 
 @dataclass(frozen=True)
+class PortfolioConfig:
+    """Tuning variables for the PortfolioAI decision layer."""
+    w_conf: float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_W_CONF", "0.30")))
+    w_ret: float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_W_RET", "0.25")))
+    w_mtf: float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_W_MTF", "0.10")))
+    w_mom: float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_W_MOM", "0.15")))
+    w_vol: float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_W_VOL", "0.10")))
+    w_rsid: float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_W_RSID", "0.05")))
+    w_risk: float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_W_RISK", "0.05")))
+
+    bull_nifty_threshold: float = field(
+        default_factory=lambda: float(os.getenv("PORTFOLIO_BULL_NIFTY_THRESHOLD", "0.002"))
+    )
+    bear_nifty_threshold: float = field(
+        default_factory=lambda: float(os.getenv("PORTFOLIO_BEAR_NIFTY_THRESHOLD", "-0.003"))
+    )
+    bull_adx_min: float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_BULL_ADX_MIN", "20.0")))
+
+    max_deploy_pct: float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_MAX_DEPLOY_PCT", "0.90")))
+    target_deploy_pct: float = field(
+        default_factory=lambda: float(os.getenv("PORTFOLIO_TARGET_DEPLOY_PCT", "0.75"))
+    )
+    max_single_stock_pct: float = field(
+        default_factory=lambda: float(os.getenv("PORTFOLIO_MAX_SINGLE_STOCK_PCT", "0.25"))
+    )
+    min_position_inr: float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_MIN_POSITION_INR", "5000")))
+    min_buy_score: float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_MIN_BUY_SCORE", "0.45")))
+
+    cooldown_bars: int = field(default_factory=lambda: int(os.getenv("PORTFOLIO_COOLDOWN_BARS", "10")))
+    min_net_gain_pct: float = field(
+        default_factory=lambda: float(os.getenv("PORTFOLIO_MIN_NET_GAIN_PCT", "0.008"))
+    )
+    brokerage_roundtrip: float = field(
+        default_factory=lambda: float(os.getenv("PORTFOLIO_BROKERAGE_ROUNDTRIP", "0.001"))
+    )
+    sell_signal_streak: int = field(default_factory=lambda: int(os.getenv("PORTFOLIO_SELL_SIGNAL_STREAK", "2")))
+
+    rsi_overbought: float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_RSI_OVERBOUGHT", "70.0")))
+    rsi_oversold: float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_RSI_OVERSOLD", "35.0")))
+    high_conviction_score: float = field(
+        default_factory=lambda: float(os.getenv("PORTFOLIO_HIGH_CONVICTION_SCORE", "0.60"))
+    )
+    low_conviction_score: float = field(
+        default_factory=lambda: float(os.getenv("PORTFOLIO_LOW_CONVICTION_SCORE", "0.45"))
+    )
+
+
+@dataclass(frozen=True)
 class Config:
     telegram: TelegramConfig = field(default_factory=TelegramConfig)
     broker: BrokerConfig = field(default_factory=BrokerConfig)
@@ -160,6 +208,7 @@ class Config:
     schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     risk: RiskConfig = field(default_factory=RiskConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
+    portfolio: PortfolioConfig = field(default_factory=PortfolioConfig)
 
 
 # ── Singleton ─────────────────────────────────────────────────────────────────
