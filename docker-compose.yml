@@ -4,6 +4,8 @@ x-app-base: &app-base
     dockerfile: Dockerfile
     target: runtime
   env_file: .env
+  environment:
+    - TZ=${TZ:-Asia/Kolkata}
   networks:
     - trademe-net
   restart: unless-stopped
@@ -119,6 +121,7 @@ services:
     command: python3 workers/telegram_worker.py
     environment:
       - PYTHONPATH=/app
+      - TZ=${TZ:-Asia/Kolkata}
     restart: always
 
 # ── Networks ──────────────────────────────────────────────────────────────────

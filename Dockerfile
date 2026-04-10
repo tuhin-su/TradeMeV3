@@ -12,7 +12,7 @@ WORKDIR /build
 
 # System build deps
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        gcc g++ libpq-dev git curl libgomp1 \
+        gcc g++ libpq-dev git curl libgomp1 tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 # Create isolated venv
@@ -33,7 +33,7 @@ RUN groupadd -r trader && useradd -r -g trader -d /app -s /sbin/nologin trader
 
 # Runtime system deps only
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libpq5 curl libgomp1 \
+        libpq5 curl libgomp1 tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy venv from builder
