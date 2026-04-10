@@ -1,89 +1,166 @@
+"""
+config.py
+=========
+Single source of truth for all application configuration.
+Loaded once at import time; all modules import `cfg` from here.
+"""
+
+from __future__ import annotations
+
 import os
+import sys
+from dataclasses import dataclass, field
 from dotenv import load_dotenv
 
-# Load .env file
-load_dotenv()
+load_dotenv(override=False)
 
 
-def _bool(val: str) -> bool:
-    return str(val).lower() in ["1", "true", "yes", "on"]
+def _bool(val: str | bool | None, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    return str(val).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _require(key: str) -> str:
+    val = os.getenv(key)
+    if not val:
+        print(f"[CONFIG] FATAL: required env var '{key}' is not set.", file=sys.stderr)
+    return val or ""
+
+
+@dataclass(frozen=True)
+class TelegramConfig:
+    bot_token: str = field(default_factory=lambda: os.getenv("TELEGRAM_BOT_TOKEN", ""))
+    username: str = field(default_factory=lambda: os.getenv("TELEGRAM_USERNAME", ""))
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.bot_token and self.username)
+
+
+@dataclass(frozen=True)
+class BrokerConfig:
+    api_key: str = field(default_factory=lambda: os.getenv("API_KEY", ""))
+    client_id: str = field(default_factory=lambda: os.getenv("CLIENT_ID", ""))
+    password: str = field(default_factory=lambda: os.getenv("PASSWORD", ""))
+    totp_secret: str = field(default_factory=lambda: os.getenv("TOTP_SECRET", ""))
+    live_trade: bool = field(default_factory=lambda: _bool(os.getenv("LIVE_TRADE"), False))
+
+
+@dataclass(frozen=True)
+class DatabaseConfig:
+    host: str = field(default_factory=lambda: os.getenv("DB_HOST", "localhost"))
+    port: int = field(default_factory=lambda: int(os.getenv("DB_PORT", "5432")))
+    name: str = field(default_factory=lambda: os.getenv("DB_NAME", "trading"))
+    user: str = field(default_factory=lambda: os.getenv("DB_USER", "trader"))
+    password: str = field(default_factory=lambda: os.getenv("DB_PASS", ""))
+
+    @property
+    def dsn(self) -> str:
+        return f"postgresql://{self.user}:{self.password}@{self.host}:{self.port}/{self.name}"
+
+
+@dataclass(frozen=True)
+class RabbitMQConfig:
+    host: str = field(default_factory=lambda: os.getenv("RABBITMQ_HOST", "localhost"))
+    port: int = field(default_factory=lambda: int(os.getenv("RABBITMQ_PORT", "5672")))
+    user: str = field(default_factory=lambda: os.getenv("RABBITMQ_USER", "trader"))
+    password: str = field(default_factory=lambda: os.getenv("RABBITMQ_PASS", ""))
+    ui_port: int = field(default_factory=lambda: int(os.getenv("RABBITMQ_UI_PORT", "15672")))
+    exchange: str = field(default_factory=lambda: os.getenv("RABBITMQ_EXCHANGE", "trademe"))
+
+    # Queue names (topic-based routing)
+    Q_SIGNALS: str = "trademe.signals"
+    Q_TRADES: str = "trademe.trades"
+    Q_PIPELINE: str = "trademe.pipeline"
+    Q_ALERTS: str = "trademe.alerts"
+    Q_ERRORS: str = "trademe.errors"
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    stock_file: str = field(default_factory=lambda: os.getenv("STOCK_FILE", "watchlist.json"))
+    log_save: bool = field(default_factory=lambda: _bool(os.getenv("LOG_SAVE"), True))
+    log_level: int = field(default_factory=lambda: int(os.getenv("LOG_LEVEL", "3")))
+    data_export_path: str = field(
+        default_factory=lambda: os.getenv("DATA_EXPORT_PATH", "./exports/data_sheet.csv")
+    )
+    backfill_years: int = field(default_factory=lambda: int(os.getenv("BACKFILL_YEARS", "3")))
+    ai_device: str = field(default_factory=lambda: os.getenv("AI_DEVICE", "cpu"))
+    ai_tree_method: str = field(default_factory=lambda: os.getenv("AI_TREE_METHOD", "hist"))
+    health_port: int = field(default_factory=lambda: int(os.getenv("HEALTH_PORT", "8080")))
+
+    # Model file paths
+    clf_model_path: str = field(
+        default_factory=lambda: os.getenv("CLF_MODEL_PATH", "./models/lgbm_clf.txt")
+    )
+    reg_model_path: str = field(
+        default_factory=lambda: os.getenv("REG_MODEL_PATH", "./models/lgbm_reg.txt")
+    )
+
+
+@dataclass(frozen=True)
+class ScheduleConfig:
+    target_hour: int = field(default_factory=lambda: int(os.getenv("TARGET_HOUR", "21")))
+    target_minute: int = field(default_factory=lambda: int(os.getenv("TARGET_MINUTE", "0")))
+
+
+@dataclass(frozen=True)
+class RiskConfig:
+    daily_loss_limit: float = field(
+        default_factory=lambda: float(os.getenv("RISK_DAILY_LOSS_LIMIT", "0.02"))
+    )
+    max_concurrent_trades: int = field(
+        default_factory=lambda: int(os.getenv("RISK_MAX_CONCURRENT_TRADES", "5"))
+    )
+    per_trade_limit: float = field(
+        default_factory=lambda: float(os.getenv("RISK_PER_TRADE_LIMIT", "0.02"))
+    )
+    recovery_mode: bool = field(
+        default_factory=lambda: _bool(os.getenv("RISK_RECOVERY_MODE"), True)
+    )
+    recovery_factor: float = field(
+        default_factory=lambda: float(os.getenv("RISK_RECOVERY_FACTOR", "0.5"))
+    )
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    """Parameters used during model training AND live inference."""
+    initial_balance: float = field(
+        default_factory=lambda: float(os.getenv("INITIAL_BALANCE", "100000"))
+    )
+    max_positions: int = field(default_factory=lambda: int(os.getenv("MAX_POSITIONS", "5")))
+    position_pct: float = field(default_factory=lambda: float(os.getenv("POSITION_PCT", "0.18")))
+    kelly_fraction: float = field(
+        default_factory=lambda: float(os.getenv("KELLY_FRACTION", "0.25"))
+    )
+    slippage: float = field(default_factory=lambda: float(os.getenv("SLIPPAGE", "0.0003")))
+    brokerage: float = field(default_factory=lambda: float(os.getenv("BROKERAGE", "0.0002")))
+    stop_loss: float = field(default_factory=lambda: float(os.getenv("STOP_LOSS", "-0.03")))
+    take_profit: float = field(default_factory=lambda: float(os.getenv("TAKE_PROFIT", "0.08")))
+    confidence_gate: float = field(
+        default_factory=lambda: float(os.getenv("CONFIDENCE_GATE", "0.65"))
+    )
+    pred_return_gate: float = field(
+        default_factory=lambda: float(os.getenv("PRED_RETURN_GATE", "0.015"))
+    )
+    hold_bars: int = field(default_factory=lambda: int(os.getenv("HOLD_BARS", "5")))
+
+
+@dataclass(frozen=True)
 class Config:
+    telegram: TelegramConfig = field(default_factory=TelegramConfig)
+    broker: BrokerConfig = field(default_factory=BrokerConfig)
+    db: DatabaseConfig = field(default_factory=DatabaseConfig)
+    mq: RabbitMQConfig = field(default_factory=RabbitMQConfig)
+    app: AppConfig = field(default_factory=AppConfig)
+    schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
+    risk: RiskConfig = field(default_factory=RiskConfig)
+    model: ModelConfig = field(default_factory=ModelConfig)
 
-    # -----------------------------
-    # TELEGRAM
-    # -----------------------------
-    TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-    TELEGRAM_USERNAME = os.getenv("TELEGRAM_USERNAME")
 
-    # -----------------------------
-    # BROKER
-    # -----------------------------
-    API_KEY = os.getenv("API_KEY")
-    CLIENT_ID = os.getenv("CLIENT_ID")
-    PASSWORD = os.getenv("PASSWORD")
-    TOTP_SECRET = os.getenv("TOTP_SECRET")
-
-    # -----------------------------
-    # DATABASE
-    # -----------------------------
-    DB_HOST = os.getenv("DB_HOST", "localhost")
-    DB_PORT = int(os.getenv("DB_PORT", 5432))
-    DB_NAME = os.getenv("DB_NAME")
-    DB_USER = os.getenv("DB_USER")
-    DB_PASS = os.getenv("DB_PASS")
-
-    # -----------------------------
-    # RABBITMQ
-    # -----------------------------
-    RABBITMQ_HOST = os.getenv("RABBITMQ_HOST", "localhost")
-    RABBITMQ_PORT = int(os.getenv("RABBITMQ_PORT", 5672))
-    RABBITMQ_USER = os.getenv("RABBITMQ_USER")
-    RABBITMQ_PASS = os.getenv("RABBITMQ_PASS")
-    RABBITMQ_UI_PORT = int(os.getenv("RABBITMQ_UI_PORT", 15672))
-
-    # -----------------------------
-    # APP CONFIG
-    # -----------------------------
-    STOCK_FILE = os.getenv("STOCK_FILE")
-    BACKFILL_YEARS = int(os.getenv("BACKFILL_YEARS", 25))
-    LOG_SAVE = _bool(os.getenv("LOG_SAVE", False))
-    LOG_LEVEL = int(os.getenv("LOG_LEVEL", 3))
-    AI_DEVICE = os.getenv("AI_DEVICE", "cpu")
-    AI_TREE_METHOD = os.getenv("AI_TREE_METHOD", "hist")
-    LIVE_TRADE = _bool(os.getenv("LIVE_TRADE", False))
-    DATA_EXPORT_PATH = str(os.getenv("DATA_EXPORT", './exports/data_sheet.csv'))
-
-    # -----------------------------
-    # SCHEDULE
-    # -----------------------------
-    TARGET_HOUR = int(os.getenv("TARGET_HOUR", 9))
-    TARGET_MINUTE = int(os.getenv("TARGET_MINUTE", 15))
-
-    # -----------------------------
-    # RISK MANAGEMENT
-    # -----------------------------
-    RISK_DAILY_LOSS_LIMIT = float(os.getenv("RISK_DAILY_LOSS_LIMIT", 0.02))
-    RISK_MAX_CONCURRENT_TRADES = int(os.getenv("RISK_MAX_CONCURRENT_TRADES", 5))
-    RISK_PER_TRADE_LIMIT = float(os.getenv("RISK_PER_TRADE_LIMIT", 0.02))
-
-    RISK_RECOVERY_MODE = _bool(os.getenv("RISK_RECOVERY_MODE", True))
-    RISK_RECOVERY_FACTOR = float(os.getenv("RISK_RECOVERY_FACTOR", 0.5))
-
-    # USE IN MODELTRANING AND PREDICTION
-    # -----------------------------
-    INITIAL_BALANCE = float(os.getenv("INITIAL_BALANCE", 100000))
-    MAX_POSITIONS = int(os.getenv("MAX_POSITIONS", 5)) # simultaneous open positions
-    POSITION_PCT        = float(os.getenv("POSITION_PCT", 0.18))       # 18% per position (up to 5 = 90% deployed)
-    KELLY_FRACTION      = float(os.getenv("KELLY_FRACTION", 0.25))       # fractional Kelly to cap bet size
-    SLIPPAGE            = float(os.getenv("SLIPPAGE", 0.0003))
-    BROKERAGE           = float(os.getenv("BROKERAGE", 0.0002))
-    STOP_LOSS           = float(os.getenv("STOP_LOSS", -0.03))      # -3%
-    TAKE_PROFIT         = float(os.getenv("TAKE_PROFIT", +0.08))      # +8%  → R:R = 2.67
-    CONFIDENCE_GATE     = float(os.getenv("CONFIDENCE_GATE", 0.8))       # only trade if max_prob > this
-    PRED_RETURN_GATE:  float = float(os.getenv("PRED_RETURN_GATE", 0.015)) # min predicted return to enter trade
-    HOLD_BARS           = int(os.getenv("HOLD_BARS", 5))          # max bars to hold position
-
-# ✅ Global config instance (use everywhere)
-config = Config()
+# ── Singleton ─────────────────────────────────────────────────────────────────
+cfg = Config()

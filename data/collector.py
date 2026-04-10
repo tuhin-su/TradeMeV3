@@ -7,9 +7,9 @@ import time
 import os
 import logging
 from utils.logger import Logger
-from addepters.mq import MQ
-from config import config
-from addepters.database import Database
+from adapters.mq import MQProducer, publish, Q_SIGNALS, Q_TRADES, Q_PIPELINE, Q_ERRORS
+from config import cfg as config
+from adapters.database import Database
 from engine.features import FeatureGenerator
 from engine.labels import LabelGenerator
 
@@ -26,7 +26,7 @@ class DataCollector:
         self.session.headers.update({
             "User-Agent": "Mozilla/5.0",
         })
-        self.mq = MQ('DataCollectorFeed')
+        from adapters.mq import publish as _mq_publish
         self.db = Database()
         self.fg = FeatureGenerator()
         self.lg = LabelGenerator()
@@ -184,7 +184,7 @@ class DataCollector:
 
     def load_symbols(self):
         try:
-            with open(config.STOCK_FILE) as f:
+            with open(config.app.stock_file) as f:
                 data = json.load(f)
 
             symbols = []
@@ -207,7 +207,7 @@ class DataCollector:
 
     def run_backfill(self):
         end_year = datetime.now().year
-        start_year = end_year - config.BACKFILL_YEARS
+        start_year = end_year - config.app.backfill_years
         
         symbols = self.load_symbols()
         

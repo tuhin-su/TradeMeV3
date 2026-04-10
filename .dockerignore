@@ -1,21 +1,59 @@
-# Docker Ignore
-# Exclude build-time only things
-.git/
+# Version control
+.git
 .gitignore
-.dockerignore
+
+# Python cache
+__pycache__
+*.py[cod]
+*.pyo
+.pytest_cache
+.mypy_cache
+
+# Virtual envs
 venv/
 .venv/
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
+env/
+.env/
 
-# Keep the base data structure but ignore large binaries/logs if generated on host
-logs/
-!logs/.gitkeep
+# Secrets — NEVER in the image
+.env
+*.key
+*.pem
+
+# Dev / build artefacts
+*.egg-info
+dist/
+build/
+.eggs/
+
+# Test / docs
+tests/
+docs/
+*.md
+!README.md
+
+# Notebooks
+*.ipynb
+.ipynb_checkpoints/
+
+# Large data files — use volumes
+exports/
+cache/
 pgdata/
-rabbitmq_data/
-data/models/model*.pkl
-data/models/xgb*.pkl
-# config should be included for defaults
-# !data/config/stock.json  # explicitly include if needed
+*.csv
+
+# Logs — use volumes
+logs/
+
+# Broker state — use volumes
+broker_data/
+
+# Backup models
+backup/
+*.tar.xz
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo

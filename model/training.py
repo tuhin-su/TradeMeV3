@@ -16,7 +16,7 @@ from sklearn.metrics import (accuracy_score, f1_score, roc_auc_score,
                              precision_recall_fscore_support, classification_report)
 from sklearn.preprocessing import label_binarize
 from imblearn.over_sampling import SMOTE
-from config import config
+from config import cfg
 
 def backup_existing_models():
     """Archives current model files into a timestamped tar.xz in the backup/ folder."""
@@ -25,8 +25,8 @@ def backup_existing_models():
         os.makedirs(backup_dir)
     
     files_to_backup = [
-        "lgbm_highprofit_clf.txt",
-        "lgbm_highprofit_reg.txt",
+        "models/lgbm_clf.txt",
+        "models/lgbm_reg.txt",
         "feature_importance_hp.csv",
         "trade_log_hp.csv",
         "highprofit_model_report.png"
@@ -51,16 +51,16 @@ def run_portfolio_simulation(df_test, y_pred, y_conf, pred_ret_te):
     Extracted from the main training loop for model comparison.
     """
     # ─── CONFIG (Re-fetched to ensure consistency) ───
-    INITIAL_BALANCE     = config.INITIAL_BALANCE
-    MAX_POSITIONS       = config.MAX_POSITIONS
-    POSITION_PCT        = config.POSITION_PCT
-    KELLY_FRACTION      = config.KELLY_FRACTION
-    SLIPPAGE            = config.SLIPPAGE
-    BROKERAGE           = config.BROKERAGE
-    STOP_LOSS           = config.STOP_LOSS
-    TAKE_PROFIT         = config.TAKE_PROFIT
-    CONFIDENCE_GATE     = config.CONFIDENCE_GATE
-    HOLD_BARS           = config.HOLD_BARS
+    INITIAL_BALANCE     = cfg.model.initial_balance
+    MAX_POSITIONS       = cfg.model.max_positions
+    POSITION_PCT        = cfg.model.position_pct
+    KELLY_FRACTION      = cfg.model.kelly_fraction
+    SLIPPAGE            = cfg.model.slippage
+    BROKERAGE           = cfg.model.brokerage
+    STOP_LOSS           = cfg.model.stop_loss
+    TAKE_PROFIT         = cfg.model.take_profit
+    CONFIDENCE_GATE     = cfg.model.confidence_gate
+    HOLD_BARS           = cfg.model.hold_bars
 
     balance      = INITIAL_BALANCE
     peak_balance = INITIAL_BALANCE
@@ -142,21 +142,21 @@ def train_model():
     backup_existing_models()
 
     # ─── CONFIG ────────────────────────────────────────────────────────────────
-    INITIAL_BALANCE     = config.INITIAL_BALANCE
-    MAX_POSITIONS       = config.MAX_POSITIONS          # simultaneous open positions
-    POSITION_PCT        = config.POSITION_PCT       # 18% per position (up to 5 = 90% deployed)
-    KELLY_FRACTION      = config.KELLY_FRACTION       # fractional Kelly to cap bet size
-    SLIPPAGE            = config.SLIPPAGE
-    BROKERAGE           = config.BROKERAGE
-    STOP_LOSS           = config.STOP_LOSS      # -3%
-    TAKE_PROFIT         = config.TAKE_PROFIT      # +8%  → R:R = 2.67
-    CONFIDENCE_GATE     = config.CONFIDENCE_GATE       # only trade if max_prob > this
-    HOLD_BARS           = config.HOLD_BARS          # max bars to hold position
+    INITIAL_BALANCE     = cfg.model.initial_balance
+    MAX_POSITIONS       = cfg.model.max_positions          # simultaneous open positions
+    POSITION_PCT        = cfg.model.position_pct       # 18% per position (up to 5 = 90% deployed)
+    KELLY_FRACTION      = cfg.model.kelly_fraction       # fractional Kelly to cap bet size
+    SLIPPAGE            = cfg.model.slippage
+    BROKERAGE           = cfg.model.brokerage
+    STOP_LOSS           = cfg.model.stop_loss      # -3%
+    TAKE_PROFIT         = cfg.model.take_profit      # +8%  → R:R = 2.67
+    CONFIDENCE_GATE     = cfg.model.confidence_gate       # only trade if max_prob > this
+    HOLD_BARS           = cfg.model.hold_bars          # max bars to hold position
 
     # ─── LOAD DATA ─────────────────────────────────────────────────────────────
     print("\n[1/9] Loading & preparing data …")
 
-    DATA_PATH = config.DATA_EXPORT_PATH
+    DATA_PATH = cfg.app.data_export_path
     df = pd.read_csv(DATA_PATH)
     df["datetime"] = pd.to_datetime(df["datetime"], utc=True)
     df.sort_values(["symbol", "datetime"], inplace=True)
@@ -577,10 +577,10 @@ def train_model():
     
     # ── PERFORMANCE COMPARISON ──
     better = True
-    if os.path.exists("lgbm_highprofit_clf.txt") and os.path.exists("lgbm_highprofit_reg.txt"):
+    if os.path.exists("models/lgbm_clf.txt") and os.path.exists("models/lgbm_reg.txt"):
         print("      Loading old model for comparison …")
-        old_clf = lgb.Booster(model_file="lgbm_highprofit_clf.txt")
-        old_reg = lgb.Booster(model_file="lgbm_highprofit_reg.txt")
+        old_clf = lgb.Booster(model_file="models/lgbm_clf.txt")
+        old_reg = lgb.Booster(model_file="models/lgbm_reg.txt")
         
         # Evaluate old model on current test set
         proba_old = old_clf.predict(X_te); y_pred_old = np.argmax(proba_old, axis=1); y_conf_old = np.max(proba_old, axis=1)
@@ -602,8 +602,8 @@ def train_model():
             print("      [RESULT] New model is better! Overwriting current files.")
 
     if better:
-        clf_model.save_model("lgbm_highprofit_clf.txt")
-        reg_model.save_model("lgbm_highprofit_reg.txt")
+        clf_model.save_model("models/lgbm_clf.txt")
+        reg_model.save_model("models/lgbm_reg.txt")
         fi.to_csv("feature_importance_hp.csv", index=False)
         if len(trades_df):
             trades_df.to_csv("trade_log_hp.csv", index=False)

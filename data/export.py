@@ -2,7 +2,7 @@ import os
 import pandas as pd
 from sqlalchemy import create_engine
 
-from config import config
+from config import cfg as config
 from utils.logger import Logger
 from urllib.parse import quote_plus
 
@@ -11,14 +11,14 @@ class Exporter:
 
     def __init__(self):
         self.logger = Logger("Exporter")
-        password = quote_plus(config.DB_PASS)
+        password = quote_plus(config.db.password)
 
         self.engine = create_engine(
-            f"postgresql://{config.DB_USER}:{password}"
-            f"@{config.DB_HOST}:{config.DB_PORT}/{config.DB_NAME}"
+            f"postgresql://{config.db.user}:{password}"
+            f"@{config.db.host}:{config.db.port}/{config.db.name}"
         )
         
-        self.export_dir = config.DATA_EXPORT_PATH
+        self.export_dir = config.app.data_export_path
         # extrat folder name
         self.export_dir = os.path.dirname(self.export_dir)
         os.makedirs(self.export_dir, exist_ok=True)

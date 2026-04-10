@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 from utils.logger import Logger
+from config import cfg
 import os
 import threading
 import uuid
@@ -151,9 +152,9 @@ class FakeBroker:
         Directory to persist portfolio and log files.
     """
 
-    SLIPPAGE_PCT   = 0.0003
-    BROKERAGE_PCT  = 0.0002
-    MAX_POSITIONS  = 5
+    SLIPPAGE_PCT   = cfg.model.slippage
+    BROKERAGE_PCT  = cfg.model.brokerage
+    MAX_POSITIONS  = cfg.model.max_positions
     DATA_DIR       = "broker_data"
 
     def __init__(
