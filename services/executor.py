@@ -112,6 +112,26 @@ class Executor:
         signal.signal(signal.SIGINT,  self._handle_shutdown)
         signal.signal(signal.SIGTERM, self._handle_shutdown)
 
+    def _standby_until_open(self):
+        """Block until the market opens, avoiding high CPU usage."""
+        from datetime import timedelta
+        now_ist = datetime.now(self.feed.market_tz)
+        oh, om = map(int, self.feed.mkt_open_raw.split(":"))
+        target = now_ist.replace(hour=oh, minute=om, second=0, microsecond=0)
+        
+        if now_ist >= target:
+            target += timedelta(days=1)
+            
+        wait_secs = int((target - now_ist).total_seconds())
+        _log.info(f"Market is CLOSED. Standing by until {target.strftime('%Y-%m-%d %H:%M')} IST "
+                  f"({wait_secs//3600}h {(wait_secs%3600)//60}m) ...")
+        
+        # Sleep in 60s increments to stay responsive to signals
+        while wait_secs > 0 and self._running:
+            sleep_chunk = min(60, wait_secs)
+            time.sleep(sleep_chunk)
+            wait_secs -= sleep_chunk
+
     # ── Entry point ───────────────────────────────────────────────────────────
 
     def run(self, max_bars: Optional[int] = None):
@@ -119,62 +139,70 @@ class Executor:
             _log.error("Engine not ready — models not loaded. Run training first.")
             sys.exit(1)
 
-        _log.success("Executor started")
-        
-        # 1. Immediate Market Hours Guard (before processing starts)
-        if not self.feed.is_market_open():
-            now_ist = datetime.now(self.feed.market_tz).strftime("%H:%M")
-            _log.warning(f"Market is currently CLOSED (Time: {now_ist} IST). Shutdown initiated.")
-            self._session_report()
-            return
+        _log.success("Executor started (Automated Standby Enabled)")
 
-        print("\n" + "═" * 72)
-        print("  TRADEME  –  LIVE TRADING LOOP")
-        print(f"  Mode     : {self.feed.mode.upper()}")
-        print(f"  Symbols  : {self.feed.symbols}")
-        print(f"  Capital  : ₹{self.broker.initial_balance:,.0f}  |  Max hold: {self.max_hold_bars} bars")
-        print(f"  Gates    : conf≥{self.engine.confidence_gate*100:.0f}%  ret≥{self.engine.pred_return_gate*100:.1f}%")
-        print("═" * 72 + "\n")
-
-        publish("pipeline.start", {"event": "executor_started", "ts": self._now(),
-                                   "mode": self.feed.mode, "symbols": self.feed.symbols})
-
-        try:
-            for batch in self.feed.stream():
+        while self._running:
+            # 1. Market Hours Guard
+            if not self.feed.is_market_open():
+                self._standby_until_open()
                 if not self._running:
                     break
                 
-                # 2. Continuous Market Hours Guard (check every cycle)
-                if not self.feed.is_market_open():
-                    now_ist = datetime.now(self.feed.market_tz).strftime("%H:%M")
-                    _log.warning(f"Market close time reached ({now_ist} IST). Initiating graceful shutdown ...")
-                    self._running = False
-                    break
+                # Reset session stats for the new trading day
+                self._bar_count = 0
+                _log.info("Standby ended. Starting new trading session ...")
 
-                t0 = time.time()
-                self._process_cycle(batch)
-                self._bar_count += 1
-                latency_ms = (time.time() - t0) * 1000
+            print("\n" + "═" * 72)
+            print("  TRADEME  –  LIVE TRADING LOOP")
+            print(f"  Mode     : {self.feed.mode.upper()}")
+            print(f"  Symbols  : {self.feed.symbols}")
+            print(f"  Capital  : ₹{self.broker.initial_balance:,.0f}  |  Max hold: {self.max_hold_bars} bars")
+            print(f"  Gates    : conf≥{self.engine.confidence_gate*100:.0f}%  ret≥{self.engine.pred_return_gate*100:.1f}%")
+            print("═" * 72 + "\n")
 
-                # Observer Delay (Pacing)
-                # In replay mode, don't just blast through at CPU speed;
-                # give the human operator a moment to read the dashboard.
-                if self.feed.mode == "replay" and self.feed.replay_speed < 500:
-                    pacing = max(0.02, 1.0 / self.feed.replay_speed) # min 20ms gap
-                    time.sleep(pacing)
+            publish("pipeline.start", {"event": "executor_started", "ts": self._now(),
+                                       "mode": self.feed.mode, "symbols": self.feed.symbols})
 
-                if self._bar_count % self.dashboard_every == 0:
-                    self._dashboard(latency_ms)
+            try:
+                # The stream will terminate itself when market closes
+                for batch in self.feed.stream():
+                    if not self._running:
+                        break
+                    
+                    # Periodic Market Hours Guard (check every cycle)
+                    if not self.feed.is_market_open():
+                        now_ist = datetime.now(self.feed.market_tz).strftime("%H:%M")
+                        _log.warning(f"Market close time reached ({now_ist} IST). Initiating graceful shutdown ...")
+                        break
 
-                if max_bars and self._bar_count >= max_bars:
-                    _log.info(f"Reached max_bars={max_bars}")
-                    break
+                    t0 = time.time()
+                    self._process_cycle(batch)
+                    self._bar_count += 1
+                    latency_ms = (time.time() - t0) * 1000
 
-        except KeyboardInterrupt:
-            pass
-        finally:
-            self._force_close_all()
-            self._session_report()
+                    if self.feed.mode == "replay" and self.feed.replay_speed < 500:
+                        pacing = max(0.02, 1.0 / self.feed.replay_speed)
+                        time.sleep(pacing)
+
+                    if self._bar_count % self.dashboard_every == 0:
+                        self._dashboard(latency_ms)
+
+                    if max_bars and self._bar_count >= max_bars:
+                        _log.info(f"Reached max_bars={max_bars}")
+                        self._running = False # Exit permanent loop if max_bars hit
+                        break
+
+            except KeyboardInterrupt:
+                self._running = False
+            except Exception as exc:
+                _log.error(f"Execution error: {exc}")
+                time.sleep(10) # Pause before retry
+            finally:
+                self._force_close_all()
+                self._session_report()
+                if max_bars: break # Stop outer loop if max_bars was set
+
+        _log.info("Executor loop terminated.")
 
     # ── Cycle processing (Batch) ──────────────────────────────────────────────
 
