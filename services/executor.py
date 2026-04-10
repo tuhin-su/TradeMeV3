@@ -120,6 +120,14 @@ class Executor:
             sys.exit(1)
 
         _log.success("Executor started")
+        
+        # 1. Immediate Market Hours Guard (before processing starts)
+        if not self.feed.is_market_open():
+            now_ist = datetime.now(self.feed.market_tz).strftime("%H:%M")
+            _log.warning(f"Market is currently CLOSED (Time: {now_ist} IST). Shutdown initiated.")
+            self._session_report()
+            return
+
         print("\n" + "═" * 72)
         print("  TRADEME  –  LIVE TRADING LOOP")
         print(f"  Mode     : {self.feed.mode.upper()}")
@@ -135,6 +143,14 @@ class Executor:
             for batch in self.feed.stream():
                 if not self._running:
                     break
+                
+                # 2. Continuous Market Hours Guard (check every cycle)
+                if not self.feed.is_market_open():
+                    now_ist = datetime.now(self.feed.market_tz).strftime("%H:%M")
+                    _log.warning(f"Market close time reached ({now_ist} IST). Initiating graceful shutdown ...")
+                    self._running = False
+                    break
+
                 t0 = time.time()
                 self._process_cycle(batch)
                 self._bar_count += 1

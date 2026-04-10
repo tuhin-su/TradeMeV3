@@ -77,13 +77,17 @@ def _send_session_report():
         
         tg.send_document(log_archive, caption="📁 Daily Logs Archive (XZ)")
 
-        # 3. Send Models
-        if os.path.exists(cfg.app.clf_model_path):
-            tg.send_document(cfg.app.clf_model_path, caption="🤖 Classifier Model (LGBM)")
-        if os.path.exists(cfg.app.reg_model_path):
-            tg.send_document(cfg.app.reg_model_path, caption="📈 Regressor Model (LGBM)")
+        # 3. Archive Models
+        model_archive = f"reports/models_{datetime.now().strftime('%Y%m%d_%H%M%S')}.tar.xz"
+        with tarfile.open(model_archive, "w:xz") as tar:
+            if os.path.exists(cfg.app.clf_model_path):
+                tar.add(cfg.app.clf_model_path, arcname=os.path.basename(cfg.app.clf_model_path))
+            if os.path.exists(cfg.app.reg_model_path):
+                tar.add(cfg.app.reg_model_path, arcname=os.path.basename(cfg.app.reg_model_path))
+        
+        tg.send_document(model_archive, caption="🤖 Trained Models Archive (tar.xz)")
 
-        _log.success("Session report sent to Telegram")
+        _log.success("Session report and model backup sent to Telegram")
 
     except Exception as exc:
         _log.error(f"Failed to generate session report: {exc}")

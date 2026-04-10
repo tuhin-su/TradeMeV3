@@ -3,7 +3,7 @@
 #  Usage: make <target>
 # ────────────────────────────────────────────────────────────────────────────
 
-.PHONY: help up down logs build collect export train executor pipeline shell \
+.PHONY: help init up down logs build collect export train executor pipeline shell \
         reset-db clean lint
 
 DOCKER = docker compose
@@ -12,6 +12,7 @@ help:
 	@echo ""
 	@echo "  TradeME — Common Commands"
 	@echo "  ─────────────────────────────────────────────────"
+	@echo "  make init        Create data directories & set permissions"
 	@echo "  make up          Start all services (detached)"
 	@echo "  make down        Stop all services"
 	@echo "  make build       Rebuild Docker images"
@@ -26,7 +27,13 @@ help:
 	@echo "  make clean       Remove volumes and containers"
 	@echo ""
 
-up:
+init:
+	@echo "  Creating data directories and setting permissions ..."
+	mkdir -p logs exports models broker_data reports
+	chmod -R 777 logs exports models broker_data reports
+	@echo "  ✅ Directories ready."
+
+up: init
 	$(DOCKER) up -d
 
 down:

@@ -47,6 +47,7 @@ COPY --chown=trader:trader . .
 
 # Create required runtime directories
 RUN mkdir -p logs exports models broker_data cache \
+    && chmod 777 logs exports models broker_data cache \
     && chown -R trader:trader /app
 
 USER trader

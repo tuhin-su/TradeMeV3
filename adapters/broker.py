@@ -615,6 +615,11 @@ class FakeBroker:
             self._write_json("trade_log.json", trade_log)
             self._write_json("order_log.json", order_history)
             self._write_json("statement.json", statements)
+        except PermissionError as exc:
+            logger.error(
+                f"FATAL: Permission denied writing to '{self.data_dir}'. "
+                f"Run: 'sudo chmod -R 777 {self.data_dir}' on host. | {exc}"
+            )
         except Exception as exc:
             logger.error(f"Background save failed: {exc}")
         finally:
