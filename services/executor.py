@@ -28,7 +28,7 @@ import pandas as pd
 from config import cfg
 from model.engine import Engine, Signal
 from model.portfolio_ai import PortfolioAI
-from adapters.broker import FakeBroker
+from adapters.broker import Broker, FakeBroker, SmartAPIBroker
 from data.feed import NSELiveFeed
 from adapters.mq import publish, Q_TRADES, Q_ALERTS, Q_ERRORS
 from utils.logger import Logger
@@ -78,7 +78,7 @@ class Executor:
     def __init__(
         self,
         engine:          Engine,
-        broker:          FakeBroker,
+        broker:          Broker,
         feed:            NSELiveFeed,
         max_hold_bars:   int  = None,
         sell_on_signal:  bool = True,
@@ -407,13 +407,22 @@ def main():
         import shutil; shutil.rmtree(args.data_dir)
         print(f"  Wiped broker data at '{args.data_dir}'\n")
 
-    symbols = args.symbols or _load_symbols("watchlist.json") or [
-        "HDFCBANK", "ICICIBANK", "INFY", "RELIANCE", "TCS"
-    ]
+    symbols = args.symbols or _load_symbols("watchlist.json")
+    if not symbols:
+        _log.error("No symbols provided and watchlist.json not found or empty. Exiting.")
+        sys.exit(1)
+        
     _log.info(f"Trading symbols: {symbols}")
 
     engine = Engine(clf_path=args.clf, reg_path=args.reg, known_symbols=symbols)
-    broker = FakeBroker(initial_balance=args.balance, data_dir=args.data_dir)
+    
+    if cfg.broker.live_trade:
+        _log.info("LIVE TRADE ENABLED — Initializing SmartAPIBroker ...")
+        broker = SmartAPIBroker()
+    else:
+        _log.info("Paper trading mode — Initializing FakeBroker ...")
+        broker = FakeBroker(initial_balance=args.balance, data_dir=args.data_dir)
+
     feed   = NSELiveFeed(
         symbols=symbols,
         mode="live" if args.live else "replay",

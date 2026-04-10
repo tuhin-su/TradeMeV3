@@ -41,18 +41,10 @@ from config import cfg
 warnings.filterwarnings("ignore")
 logger = Logger("NSELiveFeed")
 
-# Yahoo Finance tickers for NSE symbols
+# NSE symbol → Yahoo Finance ticker mapping Logic
+# Default is to append .NS to every NSE symbol.
 YF_SUFFIX = ".NS"
 NIFTY_TICKER = "^NSEI"
-
-# NSE symbol → Yahoo Finance ticker
-NSE_TO_YF: Dict[str, str] = {
-    "HDFCBANK": "HDFCBANK.NS",
-    "ICICIBANK": "ICICIBANK.NS",
-    "INFY":      "INFY.NS",
-    "RELIANCE":  "RELIANCE.NS",
-    "TCS":       "TCS.NS",
-}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -271,14 +263,19 @@ class NSELiveFeed:
         replay_csv:    str       = "data_sheet.csv",
         replay_speed:  float     = 1.0,
         granularity:   str       = None,
+        ticker_map:    Dict[str, str] = None,
     ):
-        self.symbols      = symbols or list(NSE_TO_YF.keys())
+        self.symbols      = symbols or []
+        self.ticker_map   = ticker_map or {}
         self.mode         = mode.lower()
         self.interval     = interval
         self.history_bars = history_bars
         self.replay_csv   = replay_csv
         self.replay_speed = replay_speed
         self.granularity  = granularity or cfg.app.bar_granularity
+
+        if not self.symbols and self.mode == "live":
+            logger.warning("No symbols provided to NSELiveFeed in live mode.")
         
         # Market Hours
         self.market_tz    = pytz.timezone(cfg.app.market_timezone)
@@ -293,6 +290,12 @@ class NSELiveFeed:
 
         if self.mode == "live":
             self._prefetch_history()
+
+    def _get_yf_ticker(self, sym: str) -> str:
+        """Resolve a symbol name to a Yahoo Finance ticker."""
+        if sym in self.ticker_map:
+            return self.ticker_map[sym]
+        return sym + YF_SUFFIX
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -378,11 +381,13 @@ class NSELiveFeed:
             )
             if not nifty_hist.empty:
                 nifty_hist = nifty_hist[~nifty_hist.index.duplicated(keep='last')]
-        except Exception:
+                nifty_hist.columns = [str(c).lower() for c in nifty_hist.columns]
+        except Exception as exc:
+            logger.warning(f"Failed to download Nifty history: {exc}")
             pass
 
         for sym in self.symbols:
-            yf_ticker = NSE_TO_YF.get(sym, sym + YF_SUFFIX)
+            yf_ticker = self._get_yf_ticker(sym)
             try:
                 raw = yf.download(
                     yf_ticker, period="6mo", interval=self.granularity,
@@ -412,8 +417,8 @@ class NSELiveFeed:
                 raw = raw.drop_duplicates(subset=["datetime"], keep='last')
                 raw["symbol"] = sym
 
-                if nifty_hist is not None and not nifty_hist.empty:
-                    nifty_ret = nifty_hist["Close"].pct_change().fillna(0)
+                if nifty_hist is not None and not nifty_hist.empty and "close" in nifty_hist.columns:
+                    nifty_ret = nifty_hist["close"].pct_change().fillna(0)
                     nifty_ret.index = pd.to_datetime(nifty_ret.index, utc=True)
                     raw["datetime"] = pd.to_datetime(raw["datetime"], utc=True)
                     raw = raw.set_index("datetime")
@@ -436,7 +441,7 @@ class NSELiveFeed:
         result: Dict[str, Optional[dict]] = {s: None for s in self.symbols}
         
         # 1. Prepare tickers
-        all_tickers = [NSE_TO_YF.get(s, s + YF_SUFFIX) for s in self.symbols]
+        all_tickers = [self._get_yf_ticker(s) for s in self.symbols]
         all_tickers.append(NIFTY_TICKER)
         
         t0 = time.time()
@@ -458,13 +463,21 @@ class NSELiveFeed:
         try:
             nifty_df = data[NIFTY_TICKER]
             if not nifty_df.empty:
+                nifty_df.columns = [str(c).lower() for c in nifty_df.columns]
                 # Use latest completed candle or current price change
-                nifty_ret = float(nifty_df["Close"].pct_change().iloc[-1] or 0)
-        except Exception: pass
+                if "close" in nifty_df.columns:
+                    nifty_ret = float(nifty_df["close"].pct_change().iloc[-1] or 0)
+                else:
+                    logger.warning(f"Nifty ticker present but 'close' column missing: {nifty_df.columns}")
+            else:
+                logger.warning("Nifty data batch was empty.")
+        except Exception as exc:
+            logger.debug(f"Nifty extract failed: {exc}")
+            pass
 
         # 4. Process each symbol
         for sym in self.symbols:
-            yf_ticker = NSE_TO_YF.get(sym, sym + YF_SUFFIX)
+            yf_ticker = self._get_yf_ticker(sym)
             try:
                 # Robust Indexing: yfinance MultiIndex can be tricky if a ticker missing
                 if yf_ticker not in data.columns.levels[0] if isinstance(data.columns, pd.MultiIndex) else yf_ticker not in data.columns:

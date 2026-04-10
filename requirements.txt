@@ -41,3 +41,8 @@ rich>=13.7
 python-dateutil>=2.9
 pytz>=2024.1
 typing_extensions>=4.9
+
+# ── Live Broker (Angel One) ──────────────────────────────────────────────────
+smartapi-python>=1.4.10
+pyotp>=2.9
+
