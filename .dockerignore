@@ -40,7 +40,11 @@ docs/
 exports/
 cache/
 pgdata/
+rabbitmq_data/
+models/
+reports/
 *.csv
+*.log
 
 # Logs — use volumes
 logs/
@@ -57,3 +61,4 @@ backup/
 .idea/
 *.swp
 *.swo
+.gemini/
