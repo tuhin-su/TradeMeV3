@@ -29,6 +29,8 @@ from config import cfg
 from model.engine import Engine, Signal
 from model.portfolio_ai import PortfolioAI
 from adapters.broker import Broker, FakeBroker, SmartAPIBroker
+from adapters.simulated_broker import SimulatedBroker
+from engine.exchange import Exchange
 from data.feed import NSELiveFeed
 from adapters.mq import publish, Q_TRADES, Q_ALERTS, Q_ERRORS
 from utils.logger import Logger
@@ -90,6 +92,9 @@ class Executor:
         self.max_hold_bars   = max_hold_bars or cfg.model.hold_bars
         self.sell_on_signal  = sell_on_signal
         self.dashboard_every = dashboard_every
+        
+        # Simulation components (if using SimulatedBroker)
+        self.exchange = getattr(broker, "exchange", None)
 
         # Initialize PortfolioAI (trader brain)
         self.portfolio_ai = PortfolioAI(
@@ -212,6 +217,19 @@ class Executor:
         """
         current_equity = self.broker.equity()
         current_cash   = self.broker.cash
+        
+        # 0. Sync Broker orders (check PENDING → FILLED)
+        self.broker.sync_orders()
+        
+        # 1. Update Exchange with latest market data (for simulations)
+        if self.exchange:
+            for sym, bar in bars.items():
+                self.exchange.update_market_stats(
+                    sym=sym,
+                    close=float(bar["close"]),
+                    atr=float(bar.get("atr_14", 0)),
+                    volume=float(bar.get("volume", 0))
+                )
 
         # 1. Collect signals for every symbol in this batch
         signals: Dict[str, Signal] = {}
@@ -393,6 +411,7 @@ def _parse_args():
     p.add_argument("--symbols",   nargs="+",  default=None)
     p.add_argument("--clf",       default=cfg.app.clf_model_path)
     p.add_argument("--reg",       default=cfg.app.reg_model_path)
+    p.add_argument("--sim",       action="store_true", help="Use high-fidelity exchange simulator")
     p.add_argument("--max-hold",  type=int,   default=cfg.model.hold_bars)
     p.add_argument("--data-dir",  default="broker_data")
     p.add_argument("--replay-csv",default=cfg.app.data_export_path)
@@ -419,8 +438,12 @@ def main():
     if cfg.broker.live_trade:
         _log.info("LIVE TRADE ENABLED — Initializing SmartAPIBroker ...")
         broker = SmartAPIBroker()
+    elif args.sim:
+        _log.info("High-fidelity Simulation — Initializing Exchange + SimulatedBroker ...")
+        ex = Exchange()
+        broker = SimulatedBroker(exchange=ex, initial_balance=args.balance)
     else:
-        _log.info("Paper trading mode — Initializing FakeBroker ...")
+        _log.info("Simple paper trading mode — Initializing FakeBroker ...")
         broker = FakeBroker(initial_balance=args.balance, data_dir=args.data_dir)
 
     feed   = NSELiveFeed(

@@ -99,6 +99,21 @@ class Broker(ABC):
     def print_trade_report(self):
         pass
 
+    def get_order(self, order_id: str) -> Optional[OrderRecord]:
+        return None
+
+    def sync_orders(self):
+        pass
+
+    @abstractmethod
+    def get_order(self, order_id: str) -> Optional[OrderRecord]:
+        pass
+
+    @abstractmethod
+    def sync_orders(self):
+        """Perform a status check for all pending orders."""
+        pass
+
     @property
     @abstractmethod
     def initial_balance(self) -> float:
@@ -222,19 +237,19 @@ class FakeBroker(Broker):
     DATA_DIR       = "broker_data"
 
     TICK_SIZE      = cfg.model.tick_size
-    LATENCY_SIM    = cfg.model.latency_sim
-    LATENCY_MIN    = cfg.model.latency_min_ms
-    LATENCY_MAX    = cfg.model.latency_max_ms
+    LATENCY_SIM    = True
+    LATENCY_MIN    = cfg.sim.latency_min_ms
+    LATENCY_MAX    = cfg.sim.latency_max_ms
 
     def __init__(
         self,
-        initial_balance: float = 100_000.0,
+        initial_balance: float | None = None,
         slippage_pct:    float  = SLIPPAGE_PCT,
         brokerage_pct:   float  = BROKERAGE_PCT,
         max_positions:   int    = MAX_POSITIONS,
         data_dir:        str    = DATA_DIR,
     ):
-        self._initial_balance = initial_balance
+        self._initial_balance = initial_balance if initial_balance is not None else cfg.model.initial_balance
         self.slippage_pct    = slippage_pct
         self.brokerage_pct   = brokerage_pct
         self.max_positions   = max_positions
@@ -244,7 +259,7 @@ class FakeBroker(Broker):
         self._lock = threading.Lock()
 
         # ── Live portfolio state ──────────────────────────────────────────────
-        self._cash:          float               = initial_balance
+        self._cash:          float               = self._initial_balance
         self.realised_pnl:  float               = 0.0
         self._open_positions: Dict[str, Position] = {}
         self.trade_log:     List[OrderRecord]   = []
@@ -252,7 +267,7 @@ class FakeBroker(Broker):
         self.statements:    List[AccountStatement] = []
 
         # ── Day tracking ──────────────────────────────────────────────────────
-        self._day_start_equity: float = initial_balance
+        self._day_start_equity: float = self._initial_balance
         self._today:            str   = Broker._now()[:10]
 
         # ── Background Saver ─────────────────────────────────────────────────
@@ -613,36 +628,17 @@ class FakeBroker(Broker):
     def print_trade_report(self):
         """Pretty-print trade performance report."""
         r = self.trade_report()
-        if "message" in r:
-            print(f"\n  {r['message']}")
-            return
+        # ... (truncated)
+        print("\u2550" * 62)
 
-        print("\n" + "\u2550" * 62)
-        print("  FAKE BROKER  \u2013  TRADE PERFORMANCE REPORT")
-        print("\u2550" * 62)
-        print(f"  Total Trades     : {r['total_trades']}")
-        print(f"  Winning Trades   : {r['winning_trades']} "
-              f"({r['win_rate_pct']:.1f}% win rate)")
-        print(f"  Losing Trades    : {r['losing_trades']}")
-        print(f"  Gross Profit     : \u20b9{r['gross_profit']:>10,.2f}")
-        print(f"  Gross Loss       : \u20b9{r['gross_loss']:>10,.2f}")
-        print(f"  Net Realised P&L : \u20b9{r['net_pnl']:>+10,.2f}")
-        print(f"  Profit Factor    : {r['profit_factor']:.4f}")
-        print(f"  Avg Win          : \u20b9{r['avg_win']:>10,.2f}")
-        print(f"  Avg Loss         : \u20b9{r['avg_loss']:>10,.2f}")
-        print(f"  Best Trade       : \u20b9{r['best_trade']:>+10,.2f}")
-        print(f"  Worst Trade      : \u20b9{r['worst_trade']:>+10,.2f}")
-        print("\u2500" * 62)
-        if r["trades"]:
-            print(f"  {'Symbol':<12} {'Side':<6} {'Qty':>8} {'Fill':>8} "
-                  f"{'P&L':>10} {'Time'}")
-            print("  " + "-" * 60)
-            for t in r["trades"]:
-                sign = "+" if t["pnl"] >= 0 else ""
-                print(f"  {t['symbol']:<12} {t['side']:<6} {t['qty']:>8.2f} "
-                      f"{t['fill_price']:>8.2f} "
-                      f"{sign}{t['pnl']:>9,.2f}  {t['fill_time'][:19]}")
-        print("\u2550" * 62)
+    def get_order(self, order_id: str) -> Optional[OrderRecord]:
+        for o in self.order_history:
+            if o.order_id == order_id:
+                return o
+        return None
+
+    def sync_orders(self):
+        pass # Simple broker fills instantly
 
     # ═══════════════════════════════════════════════════════════════════════════
     #  Persistence

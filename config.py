@@ -154,11 +154,24 @@ class ModelConfig:
     hold_bars: int = field(default_factory=lambda: int(os.getenv("HOLD_BARS", "60")))
     min_hold_bars: int = field(default_factory=lambda: int(os.getenv("MIN_HOLD_BARS", "5")))
 
-    # Hardening / Realism
-    latency_sim: bool = field(default_factory=lambda: _bool(os.getenv("LATENCY_SIM"), True))
-    latency_min_ms: int = field(default_factory=lambda: int(os.getenv("LATENCY_MIN_MS", "50")))
-    latency_max_ms: int = field(default_factory=lambda: int(os.getenv("LATENCY_MAX_MS", "300")))
     tick_size: float = field(default_factory=lambda: float(os.getenv("TICK_SIZE", "0.05")))
+
+
+@dataclass(frozen=True)
+class SimulationConfig:
+    """High-fidelity simulation settings."""
+    latency_min_ms: int = field(default_factory=lambda: int(os.getenv("SIM_LATENCY_MIN_MS", "50")))
+    latency_max_ms: int = field(default_factory=lambda: int(os.getenv("SIM_LATENCY_MAX_MS", "300")))
+    order_book_depth: int = field(default_factory=lambda: int(os.getenv("SIM_ORDER_BOOK_DEPTH", "5")))
+    exchange_throughput: int = field(default_factory=lambda: int(os.getenv("SIM_EXCHANGE_THROUGHPUT", "1000"))) # orders/sec
+    market_impact_k: float = field(default_factory=lambda: float(os.getenv("SIM_MARKET_IMPACT_K", "0.1")))
+    
+    # Angel One specific charges (defaults)
+    brokerage_delivery: float = 0.0
+    brokerage_intraday: float = 20.0 # flat ₹20
+    stt_delivery_pct: float = 0.001
+    stt_intraday_pct: float = 0.00025
+    gst_pct: float = 0.18
 
 
 @dataclass(frozen=True)
@@ -223,6 +236,7 @@ class Config:
     risk: RiskConfig = field(default_factory=RiskConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
     portfolio: PortfolioConfig = field(default_factory=PortfolioConfig)
+    sim: SimulationConfig = field(default_factory=SimulationConfig)
 
 
 # ── Singleton ─────────────────────────────────────────────────────────────────
