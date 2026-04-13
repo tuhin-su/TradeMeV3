@@ -238,6 +238,19 @@ class Config:
     portfolio: PortfolioConfig = field(default_factory=PortfolioConfig)
     sim: SimulationConfig = field(default_factory=SimulationConfig)
 
+    def __post_init__(self):
+        """Standardize and safeguard config values."""
+        if self.broker.live_trade:
+            # FORCE simulation latency to zero if live trade is enabled
+            # We use object.__setattr__ because the dataclass is frozen.
+            from utils.logger import Logger
+            _log = Logger("Config")
+            _log.warning("LIVE_TRADE=true: Forcing simulation latency to 0ms.")
+            sim = self.sim
+            object.__setattr__(sim, 'latency_min_ms', 0)
+            object.__setattr__(sim, 'latency_max_ms', 0)
+            object.__setattr__(sim, 'exchange_throughput', 999999)
+
 
 # ── Singleton ─────────────────────────────────────────────────────────────────
 cfg = Config()

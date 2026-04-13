@@ -799,6 +799,8 @@ class FakeBroker(Broker):
 
     def _simulate_latency(self):
         """Sleep for a random amount of time to simulate API latency."""
+        if cfg.broker.live_trade:
+            return  # NEVER sleep in live mode
         if self.LATENCY_SIM:
             ms = random.randint(self.LATENCY_MIN, self.LATENCY_MAX)
             time.sleep(ms / 1000.0)
