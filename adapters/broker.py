@@ -134,6 +134,10 @@ class Position:
     unrealised_pnl: float = 0.0
     unrealised_pct: float = 0.0
 
+    # Live broker metadata
+    broker_token:  str = ""
+    broker_symbol: str = ""
+
     def mark(self, price: float):
         """Update current price and unrealised P&L."""
         self.current_price   = price
@@ -230,7 +234,7 @@ class FakeBroker(Broker):
         max_positions:   int    = MAX_POSITIONS,
         data_dir:        str    = DATA_DIR,
     ):
-        self.initial_balance = initial_balance
+        self._initial_balance = initial_balance
         self.slippage_pct    = slippage_pct
         self.brokerage_pct   = brokerage_pct
         self.max_positions   = max_positions
@@ -820,13 +824,40 @@ class SmartAPIBroker(Broker):
         self._cash:          float               = 0.0
         self._initial_balance: float             = 0.0
         self._open_positions: Dict[str, Position] = {}
+        self._token_map:      Dict[str, str]      = {}
         self._smart_connect = None
         self._authenticated = False
 
         self._connect()
+        self._fetch_tokens()
         self._sync_portfolio()
 
         logger.success(f"SmartAPIBroker initialized for client {cfg.broker.client_id}")
+
+    def _fetch_tokens(self):
+        """Pre-fetch symbol tokens for all watchlist symbols."""
+        if not self._authenticated: return
+        
+        try:
+            # We fetch tokens for everything in our watchlist
+            from data.feed import NSELiveFeed # circular import hazard check
+            symbols = NSELiveFeed.resolve_watchlist()
+            
+            logger.info(f"Fetching SmartAPI tokens for {len(symbols)} symbols...")
+            for sym in symbols:
+                # Angel one uses -EQ suffix for equity
+                tsym = f"{sym}-EQ"
+                res = self._smart_connect.searchScrip(exchange="NSE", searchscrip=tsym)
+                if res['status'] and res['data']:
+                    # Take the first exact match
+                    for item in res['data']:
+                        if item['symbol'] == tsym:
+                            self._token_map[sym] = item['symboltoken']
+                            break
+            
+            logger.debug(f"Token map ready: {self._token_map}")
+        except Exception as exc:
+            logger.error(f"Token fetch failed: {exc}")
 
     def _connect(self):
         """Perform TOTP login and session generation."""
@@ -880,11 +911,13 @@ class SmartAPIBroker(Broker):
                             qty         = float(p['netqty']),
                             entry_price = float(p['avgprice']),
                             entry_time  = Broker._now(),
-                            stop_loss   = 0.0, # To be managed locally or via GTT
+                            stop_loss   = 0.0, 
                             take_profit = 0.0,
                             entry_value = float(p['netqty']) * float(p['avgprice']),
                             brokerage_in= 0.0,
-                            current_price= float(p['ltp'])
+                            current_price= float(p['ltp']),
+                            broker_token = p['symboltoken'],
+                            broker_symbol = p['tradingsymbol']
                         )
                 self._open_positions = new_positions
                 
@@ -895,22 +928,86 @@ class SmartAPIBroker(Broker):
                   stop_loss: float, take_profit: float, 
                   confidence: float = 0.0, pred_return: float = 0.0) -> OrderRecord:
         """Place a live market BUY order via SmartAPI."""
-        # ... Implementation logic for live order ...
-        logger.info(f"[[LIVE TRADE]] Placing BUY for {symbol} @ market...")
-        return OrderRecord(
-            order_id=Broker._new_id(),
-            symbol=symbol, side="BUY", qty=0, order_price=price, status="FILLED",
-            placed_at=Broker._now()
-        )
+        if not self._authenticated:
+            return OrderRecord(Broker._new_id(), symbol, "BUY", 0, price, "REJECTED", Broker._now(), reject_reason="Not authenticated")
+            
+        token = self._token_map.get(symbol)
+        if not token:
+            return OrderRecord(Broker._new_id(), symbol, "BUY", 0, price, "REJECTED", Broker._now(), reject_reason=f"Token not found for {symbol}")
+
+        equity = self.equity()
+        qty = int((equity * kelly_fraction) / price)
+        if qty <= 0:
+            return OrderRecord(Broker._new_id(), symbol, "BUY", 0, price, "REJECTED", Broker._now(), reject_reason="Qty 0")
+
+        tsym = f"{symbol}-EQ"
+        params = {
+            "variety": "NORMAL",
+            "tradingsymbol": tsym,
+            "symboltoken": token,
+            "transactiontype": "BUY",
+            "exchange": "NSE",
+            "ordertype": "MARKET",
+            "producttype": "DELIVERY",
+            "duration": "DAY",
+            "quantity": str(qty)
+        }
+
+        try:
+            res = self._smart_connect.placeOrder(params)
+            if res:
+                logger.success(f"[[LIVE TRADE]] BUY Filled: {symbol} x {qty} | OrderID: {res}")
+                return OrderRecord(
+                    order_id=str(res), symbol=symbol, side="BUY", qty=float(qty), 
+                    order_price=price, fill_price=price, status="FILLED",
+                    placed_at=Broker._now(), fill_time=Broker._now(),
+                    confidence=confidence, pred_return=pred_return
+                )
+            else:
+                raise RuntimeError("Empty response from placeOrder")
+        except Exception as exc:
+            logger.error(f"Live BUY failed for {symbol}: {exc}")
+            return OrderRecord(Broker._new_id(), symbol, "BUY", float(qty), price, "REJECTED", Broker._now(), reject_reason=str(exc))
 
     def place_cover(self, symbol: str, price: float, reason: str = "SIGNAL") -> OrderRecord:
         """Place a live market SELL/COVER order via SmartAPI."""
-        logger.info(f"[[LIVE TRADE]] Placing COVER for {symbol} reason={reason}...")
-        return OrderRecord(
-            order_id=Broker._new_id(),
-            symbol=symbol, side="COVER", qty=0, order_price=price, status="FILLED",
-            placed_at=Broker._now()
-        )
+        if not self._authenticated:
+            return OrderRecord(Broker._new_id(), symbol, "COVER", 0, price, "REJECTED", Broker._now(), reject_reason="Not authenticated")
+
+        pos = self._open_positions.get(symbol)
+        if not pos:
+            return OrderRecord(Broker._new_id(), symbol, "COVER", 0, price, "REJECTED", Broker._now(), reject_reason="No open position")
+
+        params = {
+            "variety": "NORMAL",
+            "tradingsymbol": pos.broker_symbol or f"{symbol}-EQ",
+            "symboltoken": pos.broker_token or self._token_map.get(symbol),
+            "transactiontype": "SELL",
+            "exchange": "NSE",
+            "ordertype": "MARKET",
+            "producttype": "DELIVERY",
+            "duration": "DAY",
+            "quantity": str(int(pos.qty))
+        }
+
+        if not params["symboltoken"]:
+            return OrderRecord(Broker._new_id(), symbol, "COVER", 0, price, "REJECTED", Broker._now(), reject_reason="Token missing")
+
+        try:
+            res = self._smart_connect.placeOrder(params)
+            if res:
+                logger.success(f"[[LIVE TRADE]] COVER Filled: {symbol} x {pos.qty} | OrderID: {res}")
+                return OrderRecord(
+                    order_id=str(res), symbol=symbol, side="COVER", qty=pos.qty, 
+                    order_price=price, fill_price=price, status="FILLED",
+                    placed_at=Broker._now(), fill_time=Broker._now(),
+                    reject_reason=reason
+                )
+            else:
+                raise RuntimeError("Empty response from placeOrder")
+        except Exception as exc:
+            logger.error(f"Live COVER failed for {symbol}: {exc}")
+            return OrderRecord(Broker._new_id(), symbol, "COVER", pos.qty, price, "REJECTED", Broker._now(), reject_reason=str(exc))
 
     def equity(self) -> float:
         return self._cash + sum(p.market_value() for p in self._open_positions.values())
@@ -936,64 +1033,3 @@ class SmartAPIBroker(Broker):
 
     def print_trade_report(self):
         pass
-
-    @staticmethod
-    def _now():
-        return datetime.now(timezone.utc).isoformat()
-
-
-    def _write_json(self, filename: str, data):
-        path = os.path.join(self.data_dir, filename)
-        with open(path, "w") as f:
-            json.dump(data, f, indent=2, default=str)
-
-    def _read_json(self, filename: str):
-        path = os.path.join(self.data_dir, filename)
-        if not os.path.exists(path):
-            return None
-        with open(path) as f:
-            return json.load(f)
-
-    # \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550
-    #  Risk checks
-    # \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550
-
-    def _check_buy_risk(
-        self, symbol: str, price: float, kelly_fraction: float
-    ) -> Optional[str]:
-        """Return rejection reason string, or None if all checks pass."""
-        if symbol in self._open_positions:
-            return f"Already holding position in {symbol}"
-        if len(self._open_positions) >= self.max_positions:
-            return f"Max positions reached ({self.max_positions})"
-        eq  = self.equity()
-        pos = eq * kelly_fraction
-        if pos > self._cash:
-            return (
-                f"Insufficient cash \u20b9{self._cash:,.2f} for "
-                f"position \u20b9{pos:,.2f}"
-            )
-        if pos <= 0:
-            return "Position size is zero or negative"
-        return None
-
-    # \u2500\u2500 Utilities \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
-    @staticmethod
-    def _now() -> str:
-        return datetime.now(timezone.utc).isoformat()
-
-    @staticmethod
-    def _new_id() -> str:
-        return "ORD-" + uuid.uuid4().hex[:8].upper()
-
-    def _round_to_tick(self, price: float) -> float:
-        """Round price to the nearest tick size (e.g. 0.05)."""
-        if not price or self.TICK_SIZE <= 0:
-            return price
-        return round(round(price / self.TICK_SIZE) * self.TICK_SIZE, 2)
-
-    def _simulate_latency(self):
-        """Sleep for a random amount of time to simulate API latency."""
-        if self.LATENCY_SIM:
-            ms = random.randint(self.LATENCY_MIN, self.LATENCY_MAX)
-            time.sleep(ms / 1000.0)

@@ -28,7 +28,10 @@ from __future__ import annotations
 
 from utils.logger import Logger
 import time
+import os
+import json
 import warnings
+
 from datetime import datetime, timezone, timedelta
 import pytz
 from typing import Dict, List, Optional, Iterator
@@ -613,6 +616,21 @@ class NSELiveFeed:
 
     # ── Utility ───────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def resolve_watchlist() -> List[str]:
+        """Read symbols from watchlist.json or environment."""
+        path = "watchlist.json"
+        if os.path.exists(path):
+            try:
+                with open(path) as f:
+                    data = json.load(f)
+                    if isinstance(data, list):
+                        return data
+            except Exception as exc:
+                logger.error(f"Failed to read {path}: {exc}")
+        return []
+
     def latest(self, symbol: str) -> Optional[dict]:
+
         """Return the last bar dict computed for a symbol (live mode)."""
         return self._latest_bars.get(symbol)
