@@ -40,6 +40,7 @@ import numpy as np
 import pandas as pd
 
 from config import cfg
+from utils.market import market_cal
 
 warnings.filterwarnings("ignore")
 logger = Logger("NSELiveFeed")
@@ -327,43 +328,12 @@ class NSELiveFeed:
             yield from self._live_stream()
 
     def is_market_open(self) -> bool:
-        """Check if current IST time is within configured market hours."""
-        now_ist = datetime.now(self.market_tz)
-        
-        # Check weekends
-        if now_ist.weekday() >= 5: # Saturday=5, Sunday=6
-            return False
-
-        # Parse times
-        oh, om = map(int, self.mkt_open_raw.split(":"))
-        ch, cm = map(int, self.mkt_close_raw.split(":"))
-
-        open_time  = now_ist.replace(hour=oh, minute=om, second=0, microsecond=0)
-        close_time = now_ist.replace(hour=ch, minute=cm, second=0, microsecond=0)
-
-        return open_time <= now_ist <= close_time
+        """Check if current time is within trading session hours."""
+        return market_cal.is_open_now()
 
     def _wait_for_market_open(self):
-        """Block until market opens if currently before hours."""
-        while not self.is_market_open():
-            now_ist = datetime.now(self.market_tz)
-            if now_ist.weekday() >= 5:
-                logger.info("Market is closed (Weekend). Standing by ...")
-                time.sleep(3600) # Sleep 1 hour
-                continue
-
-            # If it's after hours for today, we might want to wait for tomorrow.
-            # But the user asked to "just stop it" when market closes.
-            # So if we are currently AFTER close_time, we should NOT wait, just return.
-            ch, cm = map(int, self.mkt_close_raw.split(":"))
-            close_time = now_ist.replace(hour=ch, minute=cm, second=0, microsecond=0)
-            
-            if now_ist > close_time:
-                logger.warning("Market is already closed for today. Exiting.")
-                return 
-
-            logger.info(f"Market is closed. Waiting for open ({self.mkt_open_raw} IST) ...")
-            time.sleep(60)
+        """Block until market opens using professional calendar checks."""
+        market_cal.wait_for_open()
 
     # ── Live mode ─────────────────────────────────────────────────────────────
 

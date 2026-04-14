@@ -46,3 +46,6 @@ typing_extensions>=4.9
 smartapi-python>=1.4.10
 pyotp>=2.9
 
+# ── Market Calendar ──────────────────────────────────────────────────────────
+exchange_calendars>=4.5
+

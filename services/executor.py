@@ -34,6 +34,7 @@ from engine.exchange import Exchange
 from data.feed import NSELiveFeed
 from adapters.mq import publish, Q_TRADES, Q_ALERTS, Q_ERRORS
 from utils.logger import Logger
+from utils.market import market_cal
 
 _log = Logger("Executor")
 
@@ -117,25 +118,7 @@ class Executor:
         signal.signal(signal.SIGINT,  self._handle_shutdown)
         signal.signal(signal.SIGTERM, self._handle_shutdown)
 
-    def _standby_until_open(self):
-        """Block until the market opens, avoiding high CPU usage."""
-        from datetime import timedelta
-        now_ist = datetime.now(self.feed.market_tz)
-        oh, om = map(int, self.feed.mkt_open_raw.split(":"))
-        target = now_ist.replace(hour=oh, minute=om, second=0, microsecond=0)
-        
-        if now_ist >= target:
-            target += timedelta(days=1)
-            
-        wait_secs = int((target - now_ist).total_seconds())
-        _log.info(f"Market is CLOSED. Standing by until {target.strftime('%Y-%m-%d %H:%M')} IST "
-                  f"({wait_secs//3600}h {(wait_secs%3600)//60}m) ...")
-        
-        # Sleep in 60s increments to stay responsive to signals
-        while wait_secs > 0 and self._running:
-            sleep_chunk = min(60, wait_secs)
-            time.sleep(sleep_chunk)
-            wait_secs -= sleep_chunk
+
 
     # ── Entry point ───────────────────────────────────────────────────────────
 
@@ -147,15 +130,15 @@ class Executor:
         _log.success("Executor started (Automated Standby Enabled)")
 
         while self._running:
-            # 1. Market Hours Guard
-            if not self.feed.is_market_open():
-                self._standby_until_open()
+            # 1. Market Hours Guard (supports Holidays/Weekends)
+            if not market_cal.is_open_now():
+                market_cal.wait_for_open()
                 if not self._running:
                     break
                 
                 # Reset session stats for the new trading day
                 self._bar_count = 0
-                _log.info("Standby ended. Starting new trading session ...")
+                _log.info("Starting new trading session ...")
 
             print("\n" + "═" * 72)
             print("  TRADEME  –  LIVE TRADING LOOP")
@@ -175,9 +158,8 @@ class Executor:
                         break
                     
                     # Periodic Market Hours Guard (check every cycle)
-                    if not self.feed.is_market_open():
-                        now_ist = datetime.now(self.feed.market_tz).strftime("%H:%M")
-                        _log.warning(f"Market close time reached ({now_ist} IST). Initiating graceful shutdown ...")
+                    if not market_cal.is_open_now():
+                        _log.warning("Market close detected. Initiating graceful shutdown ...")
                         break
 
                     t0 = time.time()
