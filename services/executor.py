@@ -35,6 +35,7 @@ from data.feed import NSELiveFeed
 from adapters.mq import publish, Q_TRADES, Q_ALERTS, Q_ERRORS
 from utils.logger import Logger
 from utils.market import market_cal
+from services.health import HealthService
 
 _log = Logger("Executor")
 
@@ -58,6 +59,13 @@ def _get_db() -> Optional[Database]:
         except Exception as exc:
             _log.warning(f"DB unavailable — trades won't be persisted: {exc}")
     return _db
+
+_mq_available = True
+try:
+    from adapters.mq import get_producer
+    get_producer()
+except Exception:
+    _mq_available = False
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -124,8 +132,11 @@ class Executor:
 
     def run(self, max_bars: Optional[int] = None):
         if not self.engine.ready:
-            _log.error("Engine not ready — models not loaded. Run training first.")
-            sys.exit(1)
+            _log.warning("Engine not ready — attempting to load or train ...")
+            self.engine.load_or_train()
+            if not self.engine.ready:
+                _log.error("Engine failed to initialize. Exiting.")
+                sys.exit(1)
 
         _log.success("Executor started (Automated Standby Enabled)")
 
@@ -480,6 +491,10 @@ def main():
         replay_day=getattr(args, "replay_day", None),
         replay_today=args.today,
     )
+
+    # ── Health Service ────────────────────────────────────────────────────────
+    health = HealthService(engine=engine, db=_get_db(), mq=True if _mq_available else None)
+    health.start()
 
     executor = Executor(
         engine=engine, broker=broker, feed=feed,

@@ -37,6 +37,7 @@ class Exchange:
     def __init__(self):
         self.books: Dict[str, OrderBook] = {}
         self.pending_orders: List[ExchangeOrder] = []
+        self.pending_market_orders: List[ExchangeOrder] = []
         self.filled_orders: List[ExchangeOrder] = []
         
         self.tick_size = cfg.model.tick_size
@@ -54,7 +55,14 @@ class Exchange:
             depth=cfg.sim.order_book_depth,
             tick_size=self.tick_size
         )
-        # Try to match orders after book update
+        # 1. Execute market orders placed in PREVIOUS cycle using NEW book
+        market_to_execute = self.pending_market_orders[:]
+        self.pending_market_orders.clear()
+        for order in market_to_execute:
+            self._execute_market(order)
+            self.filled_orders.append(order)
+
+        # 2. Match limit orders
         self._match_orders(sym)
 
     def place_order(self, order: ExchangeOrder):
@@ -66,7 +74,8 @@ class Exchange:
         time.sleep(latency)
         
         if order.type == "MARKET":
-            self._execute_market(order)
+            # For next-bar fill, we queue and execute on update_market_stats
+            self.pending_market_orders.append(order)
         else:
             self.pending_orders.append(order)
             self._match_orders(order.symbol)

@@ -176,6 +176,14 @@ class OrderRecord:
     confidence:     float = 0.0
     pred_return:    float = 0.0
 
+    # Carry SL/TP for pending fill
+    stop_loss:      float = 0.0
+    take_profit:    float = 0.0
+
+    # Carry SL/TP for pending fill
+    stop_loss:      float = 0.0
+    take_profit:    float = 0.0
+
     def to_dict(self) -> dict:
         d = asdict(self)
         d["brokerage"] = self.charges_total   # legacy field for downstream consumers
@@ -227,6 +235,7 @@ class FakeBroker(Broker):
         self._cash:            float                  = self._initial_balance
         self.realised_pnl:     float                  = 0.0
         self._open_positions:  Dict[str, Position]    = {}
+        self._pending_orders:  List[OrderRecord]       = []
         self.trade_log:        List[OrderRecord]       = []
         self.order_history:    List[OrderRecord]       = []
         self.statements:       List[AccountStatement]  = []
@@ -275,10 +284,12 @@ class FakeBroker(Broker):
                 pred_return = pred_return,
             )
             self.order_history.append(order)
+            
+            # Carry SL/TP for pending fill
+            order.stop_loss = stop_loss
+            order.take_profit = take_profit
 
-            self._simulate_latency()
-
-            # Risk checks
+            # Initial Risk checks
             reject = self._check_buy_risk(symbol, price, kelly_fraction)
             if reject:
                 order.status        = "REJECTED"
@@ -287,66 +298,24 @@ class FakeBroker(Broker):
                 self._save()
                 return order
 
-            # Price drift during order transmission
-            drift     = 1 + random.gauss(0, 0.0001)
-            raw_price = price * drift
-            fill_price = self._round_to_tick(raw_price * (1 + cfg.model.slippage))
-
+            # Initial qty estimation (will be finalized at fill time)
             equity    = self.equity()
             pos_val   = equity * kelly_fraction
-            qty       = int(pos_val / fill_price)   # INTEGER shares only
-
+            qty       = int(pos_val / price)
             if qty <= 0:
                 order.status        = "REJECTED"
                 order.reject_reason = "Qty rounded to zero"
                 return order
-
-            # Full statutory charges — BUY leg
-            charges = calculate_indian_charges(qty=qty, price=fill_price, is_buy=True, is_intraday=True)
-            total_cost = (qty * fill_price) + charges.total
-
-            eff_cash   = self._cash * cfg.risk.mtf_multiplier if cfg.risk.mtf_enable else self._cash
-            if total_cost > eff_cash:
-                order.status        = "REJECTED"
-                order.reject_reason = f"Insufficient cash (effective: ₹{eff_cash:,.2f}, need ₹{total_cost:,.2f})"
-                return order
-
-            self._cash -= total_cost
-
-            pos = Position(
-                symbol       = symbol,
-                qty          = float(qty),
-                entry_price  = fill_price,
-                entry_time   = Broker._now(),
-                stop_loss    = self._round_to_tick(stop_loss),
-                take_profit  = self._round_to_tick(take_profit),
-                entry_value  = qty * fill_price,
-                charges_in   = charges.total,
-                current_price= fill_price,
-            )
-            self._open_positions[symbol] = pos
-
-            order.status           = "FILLED"
-            order.qty              = float(qty)
-            order.fill_price       = fill_price
-            order.fill_time        = Broker._now()
-            order.slippage         = price * cfg.model.slippage * qty
-            order.charges_total    = charges.total
-            order.charges_brokerage= charges.brokerage
-            order.charges_stt      = charges.stt
-            order.charges_exchange = charges.exchange_fees
-            order.charges_gst      = charges.gst
-            order.charges_sebi     = charges.sebi_fees
-            order.charges_stamp    = charges.stamp_duty
-
+            
+            order.qty = float(qty)
+            
+            # Simulated Latency
             self._simulate_latency()
 
-            logger.info(
-                f"BUY FILLED  {symbol:<12}  qty={qty}  fill=₹{fill_price:.2f}  "
-                f"value=₹{qty*fill_price:,.2f}  charges=₹{charges.total:.2f}  "
-                f"({charges.breakdown()})  cash_left=₹{self._cash:,.2f}"
-            )
-            self._snapshot("TRADE")
+            # Queue for NEXT bar fill
+            logger.info(f"[{symbol}] BUY order PLACED (Pending fill at next bar)")
+
+            self._pending_orders.append(order)
             self._save()
             return order
 
@@ -369,61 +338,101 @@ class FakeBroker(Broker):
             )
             self.order_history.append(order)
 
-            self._simulate_latency()
-
             if symbol not in self._open_positions:
                 order.status        = "REJECTED"
                 order.reject_reason = f"No open position for {symbol}"
-                logger.warning(f"COVER REJECTED: no position for {symbol}")
                 self._save()
                 return order
 
-            pos = self._open_positions.pop(symbol)
-
-            drift      = 1 + random.gauss(0, 0.0001)
-            fill_price = self._round_to_tick(price * drift * (1 - cfg.model.slippage))
-
-            # Full statutory charges — SELL leg
-            charges    = calculate_indian_charges(qty=pos.qty, price=fill_price, is_buy=False, is_intraday=True)
-            gross_pnl  = pos.qty * (fill_price - pos.entry_price)
-            net_pnl    = gross_pnl - charges.total - pos.charges_in
-            proceeds   = (pos.qty * fill_price) - charges.total
-
-            self._cash         += proceeds
-            self.realised_pnl  += net_pnl
-
-            order.status           = "FILLED"
-            order.qty              = pos.qty
-            order.fill_price       = fill_price
-            order.fill_time        = Broker._now()
-            order.slippage         = price * cfg.model.slippage * pos.qty
-            order.charges_total    = charges.total
-            order.charges_brokerage= charges.brokerage
-            order.charges_stt      = charges.stt
-            order.charges_exchange = charges.exchange_fees
-            order.charges_gst      = charges.gst
-            order.charges_sebi     = charges.sebi_fees
-            order.charges_stamp    = charges.stamp_duty
-            order.pnl              = net_pnl
-            order.exit_reason      = reason
-
-            self.trade_log.append(order)
-
-            self._simulate_latency()
-
-            pnl_icon = "🟢" if net_pnl >= 0 else "🔴"
-            logger.info(
-                f"COVER FILLED {symbol:<12}  qty={pos.qty}  fill=₹{fill_price:.2f}  "
-                f"net_pnl={pnl_icon}₹{net_pnl:+,.2f}  charges=₹{charges.total:.2f}  "
-                f"reason={reason}  cash=₹{self._cash:,.2f}"
-            )
-
-            # Check daily loss circuit breaker
-            self._check_daily_loss()
-
-            self._snapshot("TRADE")
+            self._pending_orders.append(order)
             self._save()
             return order
+
+    def _fill_pending(self, prices: Dict[str, float]):
+        """
+        Fill orders that were placed in the PREVIOUS bar cycle using
+        the CURRENT bar cycle prices. This eliminates look-ahead bias.
+        """
+        if not self._pending_orders:
+            return
+
+        to_remove = []
+        for order in self._pending_orders:
+            symbol = order.symbol
+            price  = prices.get(symbol)
+            if not price:
+                continue
+
+            if order.side == "BUY":
+                # Final check for cash/risk using the actual fill price
+                fill_price = self._round_to_tick(price * (1 + cfg.model.slippage))
+                charges = calculate_indian_charges(qty=order.qty, price=fill_price, is_buy=True, is_intraday=True)
+                total_cost = (order.qty * fill_price) + charges.total
+                
+                # Check for cash (allowing small margin of error for slippage)
+                if total_cost > (self._cash + 10): # +10 allowance
+                    order.status = "REJECTED"
+                    order.reject_reason = "Insufficient cash at fill time"
+                    to_remove.append(order)
+                    continue
+
+                # Actually fill
+                self._cash -= total_cost
+                pos = Position(
+                    symbol       = symbol,
+                    qty          = order.qty,
+                    entry_price  = fill_price,
+                    entry_time   = Broker._now(),
+                    stop_loss    = self._round_to_tick(order.stop_loss) if hasattr(order, 'stop_loss') else 0, # SL/TP should be carried in order
+                    take_profit  = self._round_to_tick(order.take_profit) if hasattr(order, 'take_profit') else 0,
+                    entry_value  = order.qty * fill_price,
+                    charges_in   = charges.total,
+                    current_price= fill_price,
+                )
+                # Note: We need to carry SL/TP from place_buy to fill time.
+                # Since Position needs them, I'll store them in OrderRecord temporarily.
+                
+                self._open_positions[symbol] = pos
+                order.status           = "FILLED"
+                order.fill_price       = fill_price
+                order.fill_time        = Broker._now()
+                order.charges_total    = charges.total
+                logger.info(f"PENDING BUY FILLED: {symbol} @ ₹{fill_price:.2f}")
+
+            elif order.side == "COVER":
+                pos = self._open_positions.pop(symbol, None)
+                if not pos:
+                    order.status = "REJECTED"
+                    order.reject_reason = "Position vanished before fill"
+                    to_remove.append(order)
+                    continue
+
+                fill_price = self._round_to_tick(price * (1 - cfg.model.slippage))
+                charges    = calculate_indian_charges(qty=pos.qty, price=fill_price, is_buy=False, is_intraday=True)
+                net_pnl    = (pos.qty * (fill_price - pos.entry_price)) - charges.total - pos.charges_in
+                
+                self._cash         += (pos.qty * fill_price) - charges.total
+                self.realised_pnl  += net_pnl
+                
+                order.status           = "FILLED"
+                order.qty              = pos.qty
+                order.fill_price       = fill_price
+                order.fill_time        = Broker._now()
+                order.charges_total    = charges.total
+                order.pnl              = net_pnl
+                self.trade_log.append(order)
+                logger.info(f"PENDING COVER FILLED: {symbol} @ ₹{fill_price:.2f} (PNL: ₹{net_pnl:+.2f})")
+
+            to_remove.append(order)
+
+        for o in to_remove:
+            if o in self._pending_orders:
+                self._pending_orders.remove(o)
+        
+        if to_remove:
+            self._check_daily_loss()
+            self._snapshot("Fills")
+            self._save()
 
     def check_sl_tp(self, symbol: str, current_price: float) -> Optional[str]:
         if symbol not in self._open_positions:
@@ -438,6 +447,10 @@ class FakeBroker(Broker):
 
     def mark_to_market(self, prices: Dict[str, float]):
         with self._lock:
+            # 1. Fill pending orders from previous bar using latest prices
+            self._fill_pending(prices)
+
+            # 2. Update existing positions
             for sym, price in prices.items():
                 if sym in self._open_positions:
                     self._open_positions[sym].mark(price)

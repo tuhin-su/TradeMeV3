@@ -81,6 +81,8 @@ class DatabaseConfig:
     name:     str = field(default_factory=lambda: os.getenv("DB_NAME", "trading"))
     user:     str = field(default_factory=lambda: os.getenv("DB_USER", "trader"))
     password: str = field(default_factory=lambda: os.getenv("DB_PASS", ""))
+    pool_min: int = field(default_factory=lambda: int(os.getenv("DB_POOL_MIN", "2")))
+    pool_max: int = field(default_factory=lambda: int(os.getenv("DB_POOL_MAX", "10")))
 
     @property
     def dsn(self) -> str:
@@ -94,6 +96,7 @@ class RabbitMQConfig:
     user:     str = field(default_factory=lambda: os.getenv("RABBITMQ_USER", "trader"))
     password: str = field(default_factory=lambda: os.getenv("RABBITMQ_PASS", ""))
     exchange: str = field(default_factory=lambda: os.getenv("RABBITMQ_EXCHANGE", "trademe"))
+    publisher_confirms: bool = field(default_factory=lambda: _bool(os.getenv("MQ_PUBLISHER_CONFIRMS"), True))
 
     # Queue names (topic-based routing) — not configurable per-environment
     Q_SIGNALS:  str = "trademe.signals"
@@ -260,6 +263,7 @@ class Config:
     sim:       SimulationConfig= field(default_factory=SimulationConfig)
 
     def __post_init__(self):
+        self._validate_all()
         if self.broker.live_trade:
             # Validate credentials immediately so the process fails fast
             self.broker.validate_live()
@@ -267,6 +271,15 @@ class Config:
             Logger("Config").warning("LIVE_TRADE=true — forcing simulation latency to 0ms.")
             object.__setattr__(self.sim, "latency_min_ms", 0)
             object.__setattr__(self.sim, "latency_max_ms", 0)
+
+    def _validate_all(self):
+        """Minimal validation for core dependencies."""
+        # Database password is often required in production
+        if os.getenv("NODE_ENV") == "production":
+            if not self.db.password:
+                print("[CONFIG] WARNING: DB_PASS is empty in production.", file=sys.stderr)
+            if not self.mq.password:
+                print("[CONFIG] WARNING: RABBITMQ_PASS is empty in production.", file=sys.stderr)
 
 
 # ── Singleton ──────────────────────────────────────────────────────────────

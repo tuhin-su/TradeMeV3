@@ -161,21 +161,45 @@ class Engine:
         try:
             if self.package_path and os.path.exists(self.package_path):
                 self._load_package()
-            else:
+            elif os.path.exists(self.clf_path) and os.path.exists(self.reg_path):
                 self._load_txt_models()
+            else:
+                self.ready = False
+                _log.warning(
+                    "Models not found. Engine is in DEGRADED mode.\n"
+                    "Call `engine.load_or_train()` to initialize."
+                )
+                return
+
             self.ready = True
             _log.success(
                 f"Engine ready — {len(self._feature_names)} features  "
                 f"conf_gate={self.confidence_gate*100:.0f}%  "
                 f"ret_gate={self.pred_return_gate*100:.1f}%"
             )
-        except FileNotFoundError as exc:
-            _log.error(
-                f"Model files not found: {exc}\n"
-                "  Run `python main.py train` to generate them."
-            )
         except Exception as exc:
+            self.ready = False
             _log.error(f"Engine load failed: {exc}")
+
+    def load_or_train(self, force_train: bool = False):
+        """
+        Ensures models are loaded. If missing, prints clear instructions.
+        In a future version, this could trigger a 'warm-up' training session.
+        """
+        if self.ready and not force_train:
+            return
+
+        if not os.path.exists(self.clf_path) or not os.path.exists(self.reg_path):
+            _log.error(
+                "CRITICAL: LightGBM model files are missing.\n"
+                "To fix this, please run the following command in your terminal:\n\n"
+                "    python main.py train --fresh\n\n"
+                "The engine will remain in HOLD-ONLY mode until models are created."
+            )
+            self.ready = False
+            return
+
+        self._load()
 
     def _load_txt_models(self):
         for path, label in [(self.clf_path, "classifier"), (self.reg_path, "regressor")]:
@@ -244,12 +268,15 @@ class Engine:
             return sig
 
         # Run full pipeline on the buffer; result is for the latest bar
-        sig = self._run_pipeline(self._df_buffers[sym], current_equity=current_equity)[-1]
-        self._latest[sym] = sig
-
-        # Publish to MQ (non-blocking)
-        self._publish_signal(sig)
-        return sig
+        try:
+            sig = self._run_pipeline(self._df_buffers[sym], current_equity=current_equity)[-1]
+            self._latest[sym] = sig
+            # Publish to MQ (non-blocking)
+            self._publish_signal(sig)
+            return sig
+        except Exception as exc:
+            _log.error(f"Inference failed for {sym}: {exc}")
+            return self._unavailable_signal(row)
 
     def latest(self, symbol: str) -> Optional[Signal]:
         return self._latest.get(symbol)

@@ -146,8 +146,10 @@ class MQProducer:
             try:
                 if conn is None or conn.is_closed:
                     conn, channel = _connect()
+                    if cfg.mq.publisher_confirms:
+                        channel.confirm_delivery()
                     backoff = 1
-                    _log.success("MQ producer connected")
+                    _log.success(f"MQ producer connected {'(confirms: ON)' if cfg.mq.publisher_confirms else ''}")
 
                 routing_key, payload = self._q.get(timeout=5)
                 channel.basic_publish(
@@ -158,6 +160,7 @@ class MQProducer:
                         delivery_mode=2,          # persistent
                         content_type="application/json",
                     ),
+                    mandatory=True
                 )
                 self._q.task_done()
 

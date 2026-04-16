@@ -29,13 +29,10 @@ _log = Logger("Database")
 class Database:
     """Thread-safe PostgreSQL client backed by a connection pool."""
 
-    _MIN_CONN = 2
-    _MAX_CONN = 10
-
     def __init__(self):
         self._pool = psycopg2.pool.ThreadedConnectionPool(
-            self._MIN_CONN,
-            self._MAX_CONN,
+            cfg.db.pool_min,
+            cfg.db.pool_max,
             host=cfg.db.host,
             port=cfg.db.port,
             database=cfg.db.name,
