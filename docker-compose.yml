@@ -90,7 +90,7 @@ services:
   executor:
     <<: *app-base
     container_name: trademe-executor
-    command: python main.py executor --max-bars 0 --speed 5
+    command: python main.py executor
     ports:
       - "${HEALTH_PORT:-8080}:8080"
     healthcheck:

@@ -386,7 +386,8 @@ def _load_symbols(watchlist_path: str) -> List[str]:
 
 def _parse_args():
     p = argparse.ArgumentParser(description="TradeME Executor")
-    p.add_argument("--live",      action="store_true",  help="Use live Yahoo Finance feed")
+    p.add_argument("--live",      action="store_true",  help="Use live Yahoo Finance feed (default)")
+    p.add_argument("--replay",    action="store_true",  help="Replay historical data from CSV")
     p.add_argument("--speed",     type=float, default=50.0, help="Replay bars/sec")
     p.add_argument("--max-bars",  type=int,   default=500,  help="Stop after N bars (0=unlimited)")
     p.add_argument("--balance",   type=float, default=cfg.model.initial_balance)
@@ -430,7 +431,7 @@ def main():
 
     feed   = NSELiveFeed(
         symbols=symbols,
-        mode="live" if args.live else "replay",
+        mode="replay" if args.replay else "live",
         replay_csv=args.replay_csv,
         replay_speed=args.speed,
     )

@@ -5,8 +5,8 @@ Unified entry point for TradeME.
 
 Usage
 -----
-  python main.py executor             # replay mode paper trading
-  python main.py executor --live      # live NSE feed paper trading
+  python main.py executor             # live NSE feed paper trading (default)
+  python main.py executor --replay    # replay mode paper trading
   python main.py pipeline             # run training pipeline once
   python main.py pipeline --schedule  # run pipeline on daily schedule
   python main.py train                # alias: run training only
@@ -34,7 +34,7 @@ def _banner():
 
 
 def cmd_executor(args):
-    """Start the live trading executor."""
+    """Start the trading executor (defaults to live feed)."""
     from services.executor import main as executor_main
     # Rebuild sys.argv so executor's argparse sees the right flags
     sys.argv = [sys.argv[0]] + args.rest
