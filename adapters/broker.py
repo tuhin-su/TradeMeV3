@@ -283,6 +283,7 @@ class FakeBroker(Broker):
             f"positions: {len(self._open_positions)}  "
             f"data_dir: '{data_dir}'"
         )
+        self._save()
 
     # ═══════════════════════════════════════════════════════════════════════════
     #  Public Order API
@@ -511,6 +512,7 @@ class FakeBroker(Broker):
             for sym, price in prices.items():
                 if sym in self._open_positions:
                     self._open_positions[sym].mark(price)
+            self._save()
 
     # ═══════════════════════════════════════════════════════════════════════════
     #  Portfolio metrics
@@ -674,6 +676,7 @@ class FakeBroker(Broker):
             self._write_json("trade_log.json", trade_log)
             self._write_json("order_log.json", order_history)
             self._write_json("statement.json", statements)
+            # logger.debug(f"Background save completed to '{self.data_dir}'")
         except PermissionError as exc:
             logger.error(
                 f"FATAL: Permission denied writing to '{self.data_dir}'. "
@@ -728,6 +731,7 @@ class FakeBroker(Broker):
     @cash.setter
     def cash(self, value: float):
         self._cash = value
+        self._save()
 
 
     @property
