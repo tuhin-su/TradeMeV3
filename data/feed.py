@@ -267,6 +267,7 @@ class NSELiveFeed:
         replay_csv:    str       = "data_sheet.csv",
         replay_speed:  float     = 1.0,
         replay_day:    str       = None,   # "YYYY-MM-DD" or None for most recent
+        replay_today:  bool      = False,
         granularity:   str       = None,
         ticker_map:    Dict[str, str] = None,
     ):
@@ -278,6 +279,7 @@ class NSELiveFeed:
         self.replay_csv   = replay_csv
         self.replay_speed = replay_speed
         self.replay_day   = replay_day
+        self.replay_today = replay_today
         self.granularity  = granularity or cfg.app.bar_granularity
 
         if not self.symbols and self.mode == "live":
@@ -545,41 +547,80 @@ class NSELiveFeed:
           present in the CSV. Set replay_day="YYYY-MM-DD" to pick a specific day.
         """
         import pytz
-        logger.info(f"Replay mode — loading {self.replay_csv} …")
+        logger.info(f"Replay mode — initialization …")
 
-        df_all = pd.read_csv(self.replay_csv)
-        df_all["datetime"] = pd.to_datetime(df_all["datetime"], utc=True)
+        if self.replay_today:
+            df_all = self._download_replay_data()
+            if df_all.empty:
+                logger.error("Direct download failed or returned no data.")
+                return
+        else:
+            logger.info(f"Loading {self.replay_csv} …")
+            df_all = pd.read_csv(self.replay_csv)
+            df_all["datetime"] = pd.to_datetime(df_all["datetime"], utc=True)
+
         df_all.sort_values("datetime", inplace=True)
         df_all.reset_index(drop=True, inplace=True)
 
         if self.symbols:
+            original_len = len(df_all)
             df_all = df_all[df_all["symbol"].isin(self.symbols)]
+            if df_all.empty and original_len > 0:
+                logger.error(f"Filtered out ALL symbols. Your symbols: {self.symbols}. symbols in CSV: {df_all['symbol'].unique() if not df_all.empty else 'Unknown'}")
+                # Note: df_all is empty here, so we can't get unique symbols easily from it. 
+                # Let's get them from the original df before filtering.
+
+        # ── Refined symbol filtering with feedback ───────────────────────────
+        if self.symbols:
+            df_symbols = pd.read_csv(self.replay_csv, usecols=["symbol"])["symbol"].unique()
+            matches = [s for s in self.symbols if s in df_symbols]
+            if not matches:
+                logger.error(f"None of your requested symbols {self.symbols} were found in {self.replay_csv}.")
+                logger.info(f"Available symbols in CSV: {list(df_symbols)[:10]}...")
+                return
+            df_all = df_all[df_all["symbol"].isin(matches)]
 
         # ── Filter to NSE trading hours (09:15–15:30 IST) ────────────────────
         ist = pytz.timezone("Asia/Kolkata")
         dt_ist = df_all["datetime"].dt.tz_convert(ist)
-        market_open  = pd.Timestamp("09:15", tz=ist).time()
-        market_close = pd.Timestamp("15:30", tz=ist).time()
-        in_session   = (dt_ist.dt.time >= market_open) & (dt_ist.dt.time <= market_close)
-        df_all = df_all[in_session].reset_index(drop=True)
+        
+        # Check if this is Daily data
+        # Heuristic: If all bars share the same time-of-day (usually 05:30 IST for midnight UTC), it's Daily
+        is_daily = False
+        if not dt_ist.empty:
+            time_counts = dt_ist.dt.time.nunique()
+            is_daily = (time_counts == 1)
+        
+        if not is_daily:
+            market_open  = pd.Timestamp("09:15", tz=ist).time()
+            market_close = pd.Timestamp("15:30", tz=ist).time()
+            in_session   = (dt_ist.dt.time >= market_open) & (dt_ist.dt.time <= market_close)
+            df_all = df_all[in_session].reset_index(drop=True)
+            if not df_all.empty:
+                dt_ist = df_all["datetime"].dt.tz_convert(ist)
+        else:
+            logger.info(f"Detected Daily bars (Time-of-day: {dt_ist.iloc[0].time()}) — bypassing market hours filter.")
+
+        if df_all.empty:
+            logger.error("No bars remaining after filtering. Check your data range and symbol settings.")
+            return
 
         # ── Scope to a single trading day ─────────────────────────────────────
         replay_day = getattr(self, "replay_day", None)
         if replay_day:
             day_str  = str(replay_day)
-            df_day   = df_all[dt_ist.reindex(df_all.index).dt.date.astype(str) == day_str]
+            df_day   = df_all[dt_ist.dt.date.astype(str) == day_str]
             if df_day.empty:
                 logger.warning(f"No bars found for replay_day={day_str}. Using most recent day.")
                 replay_day = None
             else:
                 df_all = df_day.reset_index(drop=True)
+                dt_ist = df_all["datetime"].dt.tz_convert(ist)
 
         if replay_day is None:
             # Use the most recent trading day in the CSV
-            most_recent_date = dt_ist.reindex(df_all.index).dt.date.max()
-            df_all = df_all[
-                dt_ist.reindex(df_all.index).dt.date == most_recent_date
-            ].reset_index(drop=True)
+            most_recent_date = dt_ist.max().date()
+            df_all = df_all[dt_ist.dt.date == most_recent_date].reset_index(drop=True)
             logger.info(f"Replaying most recent trading day: {most_recent_date}")
 
         total = len(df_all)
@@ -615,6 +656,88 @@ class NSELiveFeed:
 
             if self.replay_speed < 1000:
                 time.sleep(sleep_time)
+
+    def _download_replay_data(self) -> pd.DataFrame:
+        """Download today's intraday bars directly from yfinance for all symbols."""
+        logger.info(f"Direct download mode — fetching today's ({self.granularity}) bars for: {self.symbols}")
+        import yfinance as yf
+        import numpy as np
+
+        all_tickers = [self._get_yf_ticker(s) for s in self.symbols] + [NIFTY_TICKER]
+        
+        try:
+            # Fetch last few days to ensure enough data for indicators
+            data = yf.download(
+                all_tickers, period="5d", interval=self.granularity, 
+                group_by="ticker", progress=False, auto_adjust=True
+            )
+        except Exception as e:
+            logger.error(f"YFinance download failed: {e}")
+            return pd.DataFrame()
+        
+        if data.empty:
+            return pd.DataFrame()
+            
+        # 1. Get Nifty return
+        nifty_ret = pd.DataFrame()
+        try:
+            nifty_df = data[NIFTY_TICKER].copy()
+            if not nifty_df.empty:
+                nifty_df.columns = [str(c).lower() for c in nifty_df.columns]
+                # Fix Nifty ticker data if missing columns
+                if "close" in nifty_df.columns:
+                    nifty_df["nifty_return"] = nifty_df["close"].pct_change().fillna(0)
+                    nifty_ret = nifty_df[["nifty_return"]]
+                    nifty_ret.index = pd.to_datetime(nifty_ret.index, utc=True)
+        except: pass
+
+        # 2. Process each symbol
+        dfs = []
+        for sym in self.symbols:
+            yf_ticker = self._get_yf_ticker(sym)
+            try:
+                if isinstance(data.columns, pd.MultiIndex):
+                     raw = data[yf_ticker].copy()
+                else:
+                     # Single symbol case
+                     raw = data.copy()
+                
+                if raw.empty or "Close" not in raw.columns: 
+                    logger.warning(f"No data for {sym}")
+                    continue
+                
+                raw.columns = [str(c).lower() for c in raw.columns]
+                raw = raw.loc[:, ~raw.columns.duplicated()]
+                raw.index.name = "datetime"
+                raw = raw.reset_index()
+                raw["datetime"] = pd.to_datetime(raw["datetime"], utc=True)
+                raw["symbol"] = sym
+                
+                # Join Nifty
+                if not nifty_ret.empty:
+                    raw = raw.set_index("datetime")
+                    raw = raw.join(nifty_ret, how="left").fillna(0)
+                    raw = raw.reset_index()
+
+                # Build indicators
+                processed = _build_indicators(raw)
+                dfs.append(processed)
+                
+            except Exception as e:
+                logger.error(f"Failed to process {sym} for direct replay: {e}")
+                
+        if not dfs: return pd.DataFrame()
+        
+        df_all = pd.concat(dfs).sort_values("datetime").reset_index(drop=True)
+        
+        # Finally, scope to only the most recent trading day found in this fresh download
+        ist = pytz.timezone("Asia/Kolkata")
+        dt_ist = df_all["datetime"].dt.tz_convert(ist)
+        most_recent_date = dt_ist.max().date()
+        
+        df_day = df_all[dt_ist.dt.date == most_recent_date].reset_index(drop=True)
+        logger.info(f"Prepared {len(df_day)} bars for {most_recent_date}")
+        return df_day
 
     # ── Utility ───────────────────────────────────────────────────────────────
 

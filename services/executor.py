@@ -131,7 +131,8 @@ class Executor:
 
         while self._running:
             # 1. Market Hours Guard (supports Holidays/Weekends)
-            if not market_cal.is_open_now():
+            # Skip if replaying historical data
+            if self.feed.mode != "replay" and not market_cal.is_open_now():
                 market_cal.wait_for_open()
                 if not self._running:
                     break
@@ -175,7 +176,8 @@ class Executor:
                         break
                     
                     # Periodic Market Hours Guard (check every cycle)
-                    if not market_cal.is_open_now():
+                    # Skip if replaying historical data
+                    if self.feed.mode != "replay" and not market_cal.is_open_now():
                         _log.warning("Market close detected. Initiating graceful shutdown ...")
                         break
 
@@ -429,6 +431,7 @@ def _parse_args():
     p.add_argument("--data-dir",  default="broker_data")
     p.add_argument("--replay-csv",default=cfg.app.data_export_path)
     p.add_argument("--replay-day", default=None, help="Replay specific date YYYY-MM-DD (default: most recent day in CSV)")
+    p.add_argument("--today",      action="store_true", help="Download today's data directly from market for replay")
     p.add_argument("--fresh",     action="store_true",  help="Wipe broker state")
     return p.parse_args()
 
@@ -475,6 +478,7 @@ def main():
         replay_csv=args.replay_csv,
         replay_speed=args.speed,
         replay_day=getattr(args, "replay_day", None),
+        replay_today=args.today,
     )
 
     executor = Executor(
