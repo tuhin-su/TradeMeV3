@@ -5,13 +5,14 @@ Unified entry point for TradeME.
 
 Usage
 -----
-  python main.py executor             # live NSE feed paper trading (default)
-  python main.py executor --replay    # replay mode paper trading
+  python main.py executor             # live paper trading (default)
+  python main.py executor --replay    # historical replay mode
   python main.py pipeline             # run training pipeline once
   python main.py pipeline --schedule  # run pipeline on daily schedule
   python main.py train                # alias: run training only
   python main.py collect              # alias: run data collection only
   python main.py health               # start health check server only
+  python main.py telegram-worker      # start the MQ → Telegram routing service
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ def _banner():
 
 
 def cmd_executor(args):
-    """Start the trading executor (defaults to live feed)."""
+    """Start the live trading executor."""
     from services.executor import main as executor_main
     # Rebuild sys.argv so executor's argparse sees the right flags
     sys.argv = [sys.argv[0]] + args.rest
@@ -81,6 +82,12 @@ def cmd_reset_db(_args):
     from adapters.database import Database
     Database()   # schema is created in __init__ (CREATE IF NOT EXISTS)
     print("✅  Schema reset complete.")
+    
+
+def cmd_worker(__args):
+    """Start the MQ alert → Telegram routing script."""
+    from workers.telegram_worker import main as worker_main
+    worker_main()
 
 
 # ── Argument parser ───────────────────────────────────────────────────────────
@@ -123,6 +130,10 @@ def build_parser() -> argparse.ArgumentParser:
     # reset-db
     rd = sub.add_parser("reset-db", help="Reset database schema (destructive)")
     rd.set_defaults(func=cmd_reset_db)
+    
+    # telegram-worker
+    tw = sub.add_parser("telegram-worker", help="Start MQ → Telegram routing service")
+    tw.set_defaults(func=cmd_worker)
 
     return p
 

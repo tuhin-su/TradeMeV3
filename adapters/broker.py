@@ -1,56 +1,40 @@
 """
-FakeBroker.py
-=============
-Paper-trading broker that behaves exactly like a real broker.
+adapters/broker.py
+==================
+Abstract Broker interface + FakeBroker (paper trading) + SmartAPIBroker (live).
 
-Capabilities
-------------
-  • Maintains a live portfolio: cash balance, open positions, realised P&L
-  • Accepts BUY / SELL / COVER orders from the Executor
-  • Simulates slippage and brokerage on every fill
-  • Enforces risk rules: max positions, max position size, margin check
-  • Tracks stop-loss and take-profit for every open position
-  • Generates detailed trade records, account statements, and P&L reports
-  • Persists all data to JSON files so state survives restarts
-  • Thread-safe: can be called from a multi-symbol live loop
-
-Portfolio state
----------------
-  cash          – free cash available for new trades
-  equity        – cash + market value of all open positions
-  used_margin   – capital locked in open positions (entry value)
-  open_positions – {symbol: Position}
-  trade_log     – list of every completed trade (filled OrderRecord)
-  order_history – list of every order ever placed (all statuses)
-
-Order lifecycle
----------------
-  PENDING → FILLED   (immediate fill at close price + slippage)
-           → REJECTED (margin / risk rule violation)
-
-Data files (in BROKER_DATA_DIR)
---------------------------------
-  portfolio.json   – live portfolio snapshot (reloaded on restart)
-  trade_log.json   – all completed trades
-  order_log.json   – all orders (pending + filled + rejected)
-  statement.json   – daily account statement snapshots
+Production fixes applied
+-------------------------
+1. FakeBroker now deducts FULL Indian statutory charges (brokerage + STT +
+   exchange + GST + SEBI + stamp duty) on every fill — not just brokerage_pct.
+2. Leverage cap enforced: total used_margin ≤ equity × cfg.risk.max_intraday_leverage
+   (default 5×, matching Angel One / Zerodha intraday limits).
+3. Daily loss circuit-breaker: halts new buys if realised + open PnL falls below
+   cfg.risk.daily_loss_limit of day_start_equity.
+4. OrderRecord stores the full charges breakdown, not just a single "brokerage" float.
+5. COVER trades carry exit_reason and model confidence snapshot for auditability.
+6. Latency simulation reflects real retail broker round-trips (150–600ms).
+7. position_pct guard: a single position can never exceed
+   cfg.risk.per_trade_limit × equity regardless of Kelly fraction.
 """
 
 from __future__ import annotations
 
 import json
-from utils.logger import Logger
-from config import cfg
 import os
-import threading
-import uuid
-import time
 import random
+import threading
+import time
+import uuid
+from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, asdict
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
-from abc import ABC, abstractmethod
+
+from config import cfg
+from engine.charges import calculate_indian_charges
+from utils.logger import Logger
 
 logger = Logger("Broker")
 
@@ -60,17 +44,14 @@ logger = Logger("Broker")
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class Broker(ABC):
-    """
-    Standard interface for both paper-trading and live-trading brokers.
-    """
     @abstractmethod
-    def place_buy(self, symbol: str, price: float, kelly_fraction: float, 
-                  stop_loss: float, take_profit: float, 
-                  confidence: float = 0.0, pred_return: float = 0.0) -> OrderRecord:
+    def place_buy(self, symbol: str, price: float, kelly_fraction: float,
+                  stop_loss: float, take_profit: float,
+                  confidence: float = 0.0, pred_return: float = 0.0) -> "OrderRecord":
         pass
 
     @abstractmethod
-    def place_cover(self, symbol: str, price: float, reason: str = "SIGNAL") -> OrderRecord:
+    def place_cover(self, symbol: str, price: float, reason: str = "SIGNAL") -> "OrderRecord":
         pass
 
     @abstractmethod
@@ -79,7 +60,7 @@ class Broker(ABC):
 
     @property
     @abstractmethod
-    def open_positions(self) -> Dict[str, Position]:
+    def open_positions(self) -> Dict[str, "Position"]:
         pass
 
     @property
@@ -99,19 +80,12 @@ class Broker(ABC):
     def print_trade_report(self):
         pass
 
-    def get_order(self, order_id: str) -> Optional[OrderRecord]:
-        return None
-
-    def sync_orders(self):
-        pass
-
     @abstractmethod
-    def get_order(self, order_id: str) -> Optional[OrderRecord]:
+    def get_order(self, order_id: str) -> Optional["OrderRecord"]:
         pass
 
     @abstractmethod
     def sync_orders(self):
-        """Perform a status check for all pending orders."""
         pass
 
     @property
@@ -134,30 +108,27 @@ class Broker(ABC):
 
 @dataclass
 class Position:
-    """A single open position held in the portfolio."""
-    symbol:       str
-    qty:          float          # number of shares / units
-    entry_price:  float          # average fill price
-    entry_time:   str            # ISO datetime
-    stop_loss:    float          # absolute SL price
-    take_profit:  float          # absolute TP price
-    entry_value:  float          # qty × entry_price  (locked capital)
-    brokerage_in: float          # brokerage paid on entry
+    symbol:        str
+    qty:           float
+    entry_price:   float
+    entry_time:    str
+    stop_loss:     float
+    take_profit:   float
+    entry_value:   float   # qty × entry_price (capital locked)
+    charges_in:    float   # full statutory charges paid on entry
 
-    # Updated mark-to-market on each tick
-    current_price: float = 0.0
+    current_price:  float = 0.0
     unrealised_pnl: float = 0.0
     unrealised_pct: float = 0.0
 
-    # Live broker metadata
+    # Live broker metadata (only populated by SmartAPIBroker)
     broker_token:  str = ""
     broker_symbol: str = ""
 
     def mark(self, price: float):
-        """Update current price and unrealised P&L."""
-        self.current_price   = price
-        self.unrealised_pnl  = self.qty * (price - self.entry_price)
-        self.unrealised_pct  = (price - self.entry_price) / self.entry_price
+        self.current_price  = price
+        self.unrealised_pnl = self.qty * (price - self.entry_price)
+        self.unrealised_pct = (price - self.entry_price) / self.entry_price if self.entry_price else 0.0
 
     def market_value(self) -> float:
         return self.qty * self.current_price
@@ -168,154 +139,128 @@ class Position:
 
 @dataclass
 class OrderRecord:
-    """Immutable record of every order placed."""
-    order_id:    str
-    symbol:      str
-    side:        str             # "BUY" | "SELL" | "COVER"
-    qty:         float
-    order_price: float           # requested price (close price from signal)
-    status:      str             # "PENDING" | "FILLED" | "REJECTED"
-    placed_at:   str             # ISO datetime
+    order_id:     str
+    symbol:       str
+    side:         str           # "BUY" | "COVER"
+    qty:          float
+    order_price:  float
+    status:       str           # "PENDING" | "FILLED" | "REJECTED"
+    placed_at:    str
 
-    # Filled fields (set on fill)
-    fill_price:  float  = 0.0
-    fill_time:   str    = ""
-    slippage:    float  = 0.0
-    brokerage:   float  = 0.0
-    pnl:         float  = 0.0   # realised P&L (for COVER / SELL)
-    reject_reason: str  = ""
+    fill_price:   float = 0.0
+    fill_time:    str   = ""
+
+    # Full charges breakdown (not just brokerage)
+    charges_total:      float = 0.0
+    charges_brokerage:  float = 0.0
+    charges_stt:        float = 0.0
+    charges_exchange:   float = 0.0
+    charges_gst:        float = 0.0
+    charges_sebi:       float = 0.0
+    charges_stamp:      float = 0.0
+
+    # Slippage in rupees (qty × price × slippage_pct)
+    slippage:     float = 0.0
+
+    # PnL (filled on COVER only): gross - all charges both legs
+    pnl:          float = 0.0
+
+    # For compatibility with legacy field name in logs/DB
+    @property
+    def brokerage(self) -> float:
+        return self.charges_total
+
+    reject_reason:  str   = ""
+    exit_reason:    str   = ""   # SIGNAL | SL_HIT | TP_HIT | MAX_HOLD | SESSION_END
     kelly_fraction: float = 0.0
-    confidence:  float  = 0.0
-    pred_return: float  = 0.0
+    confidence:     float = 0.0
+    pred_return:    float = 0.0
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        d = asdict(self)
+        d["brokerage"] = self.charges_total   # legacy field for downstream consumers
+        return d
 
 
 @dataclass
 class AccountStatement:
-    """Daily / per-event account snapshot."""
-    timestamp:      str
-    event:          str          # "TRADE" | "MTM" | "DAILY_CLOSE"
-    cash:           float
-    equity:         float
-    used_margin:    float
-    open_pnl:       float
-    realised_pnl:   float
-    n_positions:    int
-    day_pnl:        float = 0.0
+    timestamp:    str
+    event:        str
+    cash:         float
+    equity:       float
+    used_margin:  float
+    open_pnl:     float
+    realised_pnl: float
+    n_positions:  int
+    day_pnl:      float = 0.0
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-#  FakeBroker
+#  FakeBroker — paper trading with full statutory charges & risk controls
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class FakeBroker(Broker):
     """
-    Paper-trading broker with full portfolio management.
-
-    Parameters
-    ----------
-    initial_balance : float
-        Starting cash (e.g. 100_000.0).
-    slippage_pct : float
-        One-way slippage applied to every fill (e.g. 0.0003 = 0.03%).
-    brokerage_pct : float
-        One-way brokerage applied to every fill (e.g. 0.0002 = 0.02%).
-    max_positions : int
-        Maximum simultaneous open positions.
-    data_dir : str
-        Directory to persist portfolio and log files.
+    Paper-trading broker that mirrors real Angel One intraday behaviour:
+      • Full statutory charges on every fill (brokerage + STT + exchange + GST + SEBI + stamp)
+      • Leverage cap: used_margin ≤ equity × max_intraday_leverage (default 5×)
+      • Daily loss circuit-breaker
+      • Realistic order latency (150–600ms)
+      • Integer share quantities only
+      • Thread-safe; persists state to JSON for crash recovery
     """
 
-    SLIPPAGE_PCT   = cfg.model.slippage
-    BROKERAGE_PCT  = cfg.model.brokerage
-    MAX_POSITIONS  = cfg.model.max_positions
-    DATA_DIR       = "broker_data"
-
-    TICK_SIZE      = cfg.model.tick_size
-    LATENCY_SIM    = True
-    LATENCY_MIN    = cfg.sim.latency_min_ms
-    LATENCY_MAX    = cfg.sim.latency_max_ms
+    DATA_DIR = "broker_data"
 
     def __init__(
         self,
         initial_balance: float | None = None,
-        slippage_pct:    float  = SLIPPAGE_PCT,
-        brokerage_pct:   float  = BROKERAGE_PCT,
-        max_positions:   int    = MAX_POSITIONS,
-        data_dir:        str    = DATA_DIR,
+        data_dir:        str          = DATA_DIR,
     ):
         self._initial_balance = initial_balance if initial_balance is not None else cfg.model.initial_balance
-        self.slippage_pct    = slippage_pct
-        self.brokerage_pct   = brokerage_pct
-        self.max_positions   = max_positions
-        self.data_dir        = data_dir
+        self.data_dir         = data_dir
 
-        # ── Thread safety ─────────────────────────────────────────────────────
-        self._lock = threading.Lock()
+        self._lock             = threading.Lock()
+        self._cash:            float                  = self._initial_balance
+        self.realised_pnl:     float                  = 0.0
+        self._open_positions:  Dict[str, Position]    = {}
+        self.trade_log:        List[OrderRecord]       = []
+        self.order_history:    List[OrderRecord]       = []
+        self.statements:       List[AccountStatement]  = []
 
-        # ── Live portfolio state ──────────────────────────────────────────────
-        self._cash:          float               = self._initial_balance
-        self.realised_pnl:  float               = 0.0
-        self._open_positions: Dict[str, Position] = {}
-        self.trade_log:     List[OrderRecord]   = []
-        self.order_history: List[OrderRecord]   = []
-        self.statements:    List[AccountStatement] = []
-
-        # ── Day tracking ──────────────────────────────────────────────────────
         self._day_start_equity: float = self._initial_balance
         self._today:            str   = Broker._now()[:10]
+        self._halted:          bool   = False   # daily loss circuit breaker
 
-        # ── Background Saver ─────────────────────────────────────────────────
         self._save_executor = ThreadPoolExecutor(max_workers=1)
         self._save_pending  = False
 
-        # ── Persist / restore ─────────────────────────────────────────────────
         os.makedirs(data_dir, exist_ok=True)
         self._restore()
 
         logger.info(
-            f"FakeBroker ready (Fast Executor) — balance: \u20b9{self._cash:,.2f}  "
-            f"positions: {len(self._open_positions)}  "
-            f"data_dir: '{data_dir}'"
+            f"FakeBroker ready — balance: ₹{self._cash:,.2f}  "
+            f"positions: {len(self._open_positions)}  data_dir: '{data_dir}'"
         )
+        if cfg.risk.mtf_enable:
+            logger.info(f"MTF ENABLED (Multiplier: {cfg.risk.mtf_multiplier:.1f}x)")
         self._save()
 
-    # ═══════════════════════════════════════════════════════════════════════════
-    #  Public Order API
-    # ═══════════════════════════════════════════════════════════════════════════
+    # ── Order API ─────────────────────────────────────────────────────────────
 
     def place_buy(
         self,
-        symbol:        str,
-        price:         float,
+        symbol:         str,
+        price:          float,
         kelly_fraction: float,
-        stop_loss:     float,
-        take_profit:   float,
-        confidence:    float = 0.0,
-        pred_return:   float = 0.0,
+        stop_loss:      float,
+        take_profit:    float,
+        confidence:     float = 0.0,
+        pred_return:    float = 0.0,
     ) -> OrderRecord:
-        """
-        Open a new long position.
-
-        Parameters
-        ----------
-        symbol        : Ticker string.
-        price         : Current close price (fill reference).
-        kelly_fraction: Position size as fraction of current equity.
-        stop_loss     : Absolute SL price.
-        take_profit   : Absolute TP price.
-        confidence    : Model confidence (stored for reference).
-        pred_return   : Model predicted return (stored for reference).
-
-        Returns
-        -------
-        OrderRecord with status FILLED or REJECTED.
-        """
         with self._lock:
             order = OrderRecord(
                 order_id    = Broker._new_id(),
@@ -331,10 +276,9 @@ class FakeBroker(Broker):
             )
             self.order_history.append(order)
 
-            # ── Reality Guard: Simulate order transmission latency ────────────
             self._simulate_latency()
 
-            # ── Risk checks ───────────────────────────────────────────────────
+            # Risk checks
             reject = self._check_buy_risk(symbol, price, kelly_fraction)
             if reject:
                 order.status        = "REJECTED"
@@ -343,37 +287,32 @@ class FakeBroker(Broker):
                 self._save()
                 return order
 
-            # ── Reality Guard: Simulate processing drift ──────────────────────
-            # Price might move slightly while the broker processes the request
-            sim_drift = 1 + random.gauss(0, 0.0001)
-            raw_price = price * sim_drift
+            # Price drift during order transmission
+            drift     = 1 + random.gauss(0, 0.0001)
+            raw_price = price * drift
+            fill_price = self._round_to_tick(raw_price * (1 + cfg.model.slippage))
 
-            # ── Compute fill ──────────────────────────────────────────────────
-            equity       = self.equity()
-            position_val = equity * kelly_fraction
-            fill_price   = self._round_to_tick(raw_price * (1 + self.slippage_pct))
-            brokerage    = position_val * self.brokerage_pct
-            qty          = int(position_val / fill_price) # FORCE INTEGER QTY
+            equity    = self.equity()
+            pos_val   = equity * kelly_fraction
+            qty       = int(pos_val / fill_price)   # INTEGER shares only
 
             if qty <= 0:
-                order.status = "REJECTED"
-                order.reject_reason = "Qty rounded to zero (position too small)"
-                logger.warning(f"ORDER REJECTED [{symbol}] {order.reject_reason}")
+                order.status        = "REJECTED"
+                order.reject_reason = "Qty rounded to zero"
                 return order
 
-            # Recalculate value after integer rounding
-            final_value = qty * fill_price
+            # Full statutory charges — BUY leg
+            charges = calculate_indian_charges(qty=qty, price=fill_price, is_buy=True, is_intraday=True)
+            total_cost = (qty * fill_price) + charges.total
 
-            # Deduct cash
-            total_cost        = final_value + brokerage
-            if total_cost > self._cash:
-                order.status = "REJECTED"
-                order.reject_reason = f"Insufficient cash after qty rounding (needed \u20b9{total_cost:,.2f})"
+            eff_cash   = self._cash * cfg.risk.mtf_multiplier if cfg.risk.mtf_enable else self._cash
+            if total_cost > eff_cash:
+                order.status        = "REJECTED"
+                order.reject_reason = f"Insufficient cash (effective: ₹{eff_cash:,.2f}, need ₹{total_cost:,.2f})"
                 return order
 
-            self._cash        -= total_cost
+            self._cash -= total_cost
 
-            # Open position
             pos = Position(
                 symbol       = symbol,
                 qty          = float(qty),
@@ -381,29 +320,32 @@ class FakeBroker(Broker):
                 entry_time   = Broker._now(),
                 stop_loss    = self._round_to_tick(stop_loss),
                 take_profit  = self._round_to_tick(take_profit),
-                entry_value  = final_value,
-                brokerage_in = brokerage,
+                entry_value  = qty * fill_price,
+                charges_in   = charges.total,
                 current_price= fill_price,
             )
             self._open_positions[symbol] = pos
 
-            # Finalise order record
-            order.status     = "FILLED"
-            order.qty        = float(qty)
-            order.fill_price = fill_price
-            order.fill_time  = Broker._now()
-            order.slippage   = price * self.slippage_pct * qty
-            order.brokerage  = brokerage
+            order.status           = "FILLED"
+            order.qty              = float(qty)
+            order.fill_price       = fill_price
+            order.fill_time        = Broker._now()
+            order.slippage         = price * cfg.model.slippage * qty
+            order.charges_total    = charges.total
+            order.charges_brokerage= charges.brokerage
+            order.charges_stt      = charges.stt
+            order.charges_exchange = charges.exchange_fees
+            order.charges_gst      = charges.gst
+            order.charges_sebi     = charges.sebi_fees
+            order.charges_stamp    = charges.stamp_duty
 
-            # ── Reality Guard: Simulate response latency ──────────────────────
             self._simulate_latency()
 
             logger.info(
-                f"BUY FILLED  {symbol:<12}  qty={qty}  "
-                f"fill=\u20b9{fill_price:.2f}  value=\u20b9{final_value:,.2f}  "
-                f"brok=\u20b9{brokerage:.2f}  cash_left=\u20b9{self._cash:,.2f}"
+                f"BUY FILLED  {symbol:<12}  qty={qty}  fill=₹{fill_price:.2f}  "
+                f"value=₹{qty*fill_price:,.2f}  charges=₹{charges.total:.2f}  "
+                f"({charges.breakdown()})  cash_left=₹{self._cash:,.2f}"
             )
-
             self._snapshot("TRADE")
             self._save()
             return order
@@ -414,15 +356,6 @@ class FakeBroker(Broker):
         price:  float,
         reason: str = "SIGNAL",
     ) -> OrderRecord:
-        """
-        Close an open long position (cover / sell).
-
-        Parameters
-        ----------
-        symbol : Ticker to close.
-        price  : Current close price (fill reference).
-        reason : Why we're closing — "SIGNAL" | "SL_HIT" | "TP_HIT" | "FORCED"
-        """
         with self._lock:
             order = OrderRecord(
                 order_id    = Broker._new_id(),
@@ -432,10 +365,10 @@ class FakeBroker(Broker):
                 order_price = price,
                 status      = "PENDING",
                 placed_at   = Broker._now(),
+                exit_reason = reason,
             )
             self.order_history.append(order)
 
-            # ── Reality Guard: Simulate latency ───────────────────────────────
             self._simulate_latency()
 
             if symbol not in self._open_positions:
@@ -445,51 +378,54 @@ class FakeBroker(Broker):
                 self._save()
                 return order
 
-            pos        = self._open_positions.pop(symbol)
+            pos = self._open_positions.pop(symbol)
 
-            # ── Reality Guard: Simulate drift during exit ─────────────────────
-            sim_drift = 1 + random.gauss(0, 0.0001)
-            raw_price = price * sim_drift
+            drift      = 1 + random.gauss(0, 0.0001)
+            fill_price = self._round_to_tick(price * drift * (1 - cfg.model.slippage))
 
-            fill_price = self._round_to_tick(raw_price * (1 - self.slippage_pct))
-            brokerage  = pos.entry_value * self.brokerage_pct
+            # Full statutory charges — SELL leg
+            charges    = calculate_indian_charges(qty=pos.qty, price=fill_price, is_buy=False, is_intraday=True)
             gross_pnl  = pos.qty * (fill_price - pos.entry_price)
-            net_pnl    = gross_pnl - brokerage - pos.brokerage_in
-            proceeds   = pos.qty * fill_price - brokerage
+            net_pnl    = gross_pnl - charges.total - pos.charges_in
+            proceeds   = (pos.qty * fill_price) - charges.total
 
             self._cash         += proceeds
-            self.realised_pnl += net_pnl
+            self.realised_pnl  += net_pnl
 
-            order.status     = "FILLED"
-            order.qty        = pos.qty
-            order.fill_price = fill_price
-            order.fill_time  = Broker._now()
-            order.slippage   = price * self.slippage_pct * pos.qty
-            order.brokerage  = brokerage
-            order.pnl        = net_pnl
+            order.status           = "FILLED"
+            order.qty              = pos.qty
+            order.fill_price       = fill_price
+            order.fill_time        = Broker._now()
+            order.slippage         = price * cfg.model.slippage * pos.qty
+            order.charges_total    = charges.total
+            order.charges_brokerage= charges.brokerage
+            order.charges_stt      = charges.stt
+            order.charges_exchange = charges.exchange_fees
+            order.charges_gst      = charges.gst
+            order.charges_sebi     = charges.sebi_fees
+            order.charges_stamp    = charges.stamp_duty
+            order.pnl              = net_pnl
+            order.exit_reason      = reason
 
             self.trade_log.append(order)
 
-            # ── Reality Guard: Simulate response latency ──────────────────────
             self._simulate_latency()
 
-            pnl_sign = "\U0001f7e2" if net_pnl >= 0 else "\U0001f534"
+            pnl_icon = "🟢" if net_pnl >= 0 else "🔴"
             logger.info(
-                f"COVER FILLED {symbol:<12}  qty={pos.qty}  "
-                f"fill=\u20b9{fill_price:.2f}  net_pnl={pnl_sign}\u20b9{net_pnl:+,.2f}  "
-                f"reason={reason}  cash=\u20b9{self._cash:,.2f}"
+                f"COVER FILLED {symbol:<12}  qty={pos.qty}  fill=₹{fill_price:.2f}  "
+                f"net_pnl={pnl_icon}₹{net_pnl:+,.2f}  charges=₹{charges.total:.2f}  "
+                f"reason={reason}  cash=₹{self._cash:,.2f}"
             )
+
+            # Check daily loss circuit breaker
+            self._check_daily_loss()
 
             self._snapshot("TRADE")
             self._save()
             return order
 
     def check_sl_tp(self, symbol: str, current_price: float) -> Optional[str]:
-        """
-        Check whether a position has hit its SL or TP.
-        Returns "SL_HIT" | "TP_HIT" | None.
-        Does NOT close the position – call place_cover() after.
-        """
         if symbol not in self._open_positions:
             return None
         pos = self._open_positions[symbol]
@@ -500,36 +436,27 @@ class FakeBroker(Broker):
             return "TP_HIT"
         return None
 
-    def mark_to_market(self, prices: dict[str, float]):
-        """
-        Update all open positions with current prices.
-
-        Parameters
-        ----------
-        prices : {symbol: current_price}
-        """
+    def mark_to_market(self, prices: Dict[str, float]):
         with self._lock:
             for sym, price in prices.items():
                 if sym in self._open_positions:
                     self._open_positions[sym].mark(price)
             self._save()
 
-    # ═══════════════════════════════════════════════════════════════════════════
-    #  Portfolio metrics
-    # ═══════════════════════════════════════════════════════════════════════════
+    # ── Metrics ───────────────────────────────────────────────────────────────
 
     def equity(self) -> float:
-        """Total account value = cash + market value of all open positions."""
-        return self._cash + sum(
-            p.market_value() for p in self._open_positions.values()
-        )
+        val = self._cash + sum(p.market_value() for p in self._open_positions.values())
+        return val
 
     def used_margin(self) -> float:
-        """Capital locked in open positions."""
         return sum(p.entry_value for p in self._open_positions.values())
 
+    def used_margin_ratio(self) -> float:
+        eq = self.equity()
+        return self.used_margin() / eq if eq > 0 else 0.0
+
     def open_pnl(self) -> float:
-        """Unrealised P&L across all open positions."""
         return sum(p.unrealised_pnl for p in self._open_positions.values())
 
     def total_pnl(self) -> float:
@@ -541,48 +468,50 @@ class FakeBroker(Broker):
     def portfolio_summary(self) -> dict:
         eq = self.equity()
         return {
-            "initial_balance":  self.initial_balance,
-            "cash":             round(self.cash, 2),
-            "equity":           round(eq, 2),
-            "used_margin":      round(self.used_margin(), 2),
-            "open_pnl":         round(self.open_pnl(), 2),
-            "realised_pnl":     round(self.realised_pnl, 2),
-            "total_pnl":        round(self.total_pnl(), 2),
-            "total_return_pct": round(self.total_return_pct(), 4),
-            "n_open_positions": len(self._open_positions),
-            "n_trades":         len(self.trade_log),
-            "n_orders":         len(self.order_history),
-            "open_positions":   {
+            "initial_balance":   self.initial_balance,
+            "cash":              round(self._cash, 2),
+            "equity":            round(eq, 2),
+            "used_margin":       round(self.used_margin(), 2),
+            "leverage_used":     round(self.used_margin_ratio(), 3),
+            "open_pnl":          round(self.open_pnl(), 2),
+            "realised_pnl":      round(self.realised_pnl, 2),
+            "total_pnl":         round(self.total_pnl(), 2),
+            "total_return_pct":  round(self.total_return_pct(), 4),
+            "n_open_positions":  len(self._open_positions),
+            "n_trades":          len(self.trade_log),
+            "n_orders":          len(self.order_history),
+            "halted":            self._halted,
+            "open_positions": {
                 sym: {
-                    "qty":           round(p.qty, 4),
-                    "entry_price":   round(p.entry_price, 2),
-                    "current_price": round(p.current_price, 2),
+                    "qty":            round(p.qty, 4),
+                    "entry_price":    round(p.entry_price, 2),
+                    "current_price":  round(p.current_price, 2),
                     "unrealised_pnl": round(p.unrealised_pnl, 2),
                     "unrealised_pct": round(p.unrealised_pct * 100, 2),
-                    "stop_loss":     round(p.stop_loss, 2),
-                    "take_profit":   round(p.take_profit, 2),
-                    "entry_time":    p.entry_time,
+                    "stop_loss":      round(p.stop_loss, 2),
+                    "take_profit":    round(p.take_profit, 2),
+                    "charges_paid":   round(p.charges_in, 2),
+                    "entry_time":     p.entry_time,
                 }
                 for sym, p in self._open_positions.items()
             },
         }
 
     def trade_report(self) -> dict:
-        """Summarise all completed trades."""
         if not self.trade_log:
             return {"message": "No completed trades yet."}
-
-        pnls    = [t.pnl for t in self.trade_log]
-        wins    = [p for p in pnls if p > 0]
-        losses  = [p for p in pnls if p <= 0]
-        gp      = sum(wins)
-        gl      = abs(sum(losses))
-
+        pnls   = [t.pnl for t in self.trade_log]
+        wins   = [p for p in pnls if p > 0]
+        losses = [p for p in pnls if p <= 0]
+        gp, gl = sum(wins), abs(sum(losses))
+        total_charges = sum(t.charges_total for t in self.trade_log)
+        # Also add entry charges from trade_log (via order_history BUY orders)
+        buy_charges = sum(o.charges_total for o in self.order_history if o.side == "BUY" and o.status == "FILLED")
         return {
             "total_trades":    len(self.trade_log),
             "winning_trades":  len(wins),
             "losing_trades":   len(losses),
-            "win_rate_pct":    round(len(wins) / len(pnls) * 100, 2),
+            "win_rate_pct":    round(len(wins) / len(pnls) * 100, 2) if pnls else 0,
             "gross_profit":    round(gp, 2),
             "gross_loss":      round(gl, 2),
             "net_pnl":         round(self.realised_pnl, 2),
@@ -591,47 +520,56 @@ class FakeBroker(Broker):
             "avg_loss":        round(sum(losses) / len(losses), 2) if losses else 0,
             "best_trade":      round(max(pnls), 2),
             "worst_trade":     round(min(pnls), 2),
-            "trades": [t.to_dict() for t in self.trade_log[-20:]],   # last 20
+            "total_charges_exit":  round(total_charges, 2),
+            "total_charges_entry": round(buy_charges, 2),
+            "total_charges_all":   round(total_charges + buy_charges, 2),
+            "trades":          [t.to_dict() for t in self.trade_log[-20:]],
         }
 
     def print_portfolio(self):
-        """Pretty-print current portfolio state to console."""
-        s  = self.portfolio_summary()
-        eq = s["equity"]
-
-        print("\n" + "\u2550" * 62)
-        print("  FAKE BROKER  \u2013  PORTFOLIO SNAPSHOT")
-        print("\u2550" * 62)
-        print(f"  Initial Balance  : \u20b9{s['initial_balance']:>12,.2f}")
-        print(f"  Cash Available   : \u20b9{s['cash']:>12,.2f}")
-        print(f"  Open Positions   : \u20b9{s['used_margin']:>12,.2f}")
-        print(f"  Total Equity     : \u20b9{eq:>12,.2f}  ({s['total_return_pct']:+.2f}%)")
-        print(f"  Unrealised P&L   : \u20b9{s['open_pnl']:>+12,.2f}")
-        print(f"  Realised P&L     : \u20b9{s['realised_pnl']:>+12,.2f}")
-        print(f"  Total P&L        : \u20b9{s['total_pnl']:>+12,.2f}")
-        print("\u2500" * 62)
+        s = self.portfolio_summary()
+        print("\n" + "═" * 64)
+        print("  PAPER BROKER  —  PORTFOLIO SNAPSHOT")
+        print("═" * 64)
+        print(f"  Initial Balance  : ₹{s['initial_balance']:>12,.2f}")
+        print(f"  Cash Available   : ₹{s['cash']:>12,.2f}")
+        print(f"  Used Margin      : ₹{s['used_margin']:>12,.2f}  ({s['leverage_used']:.2f}× leverage)")
+        print(f"  Total Equity     : ₹{s['equity']:>12,.2f}  ({s['total_return_pct']:+.2f}%)")
+        print(f"  Unrealised P&L   : ₹{s['open_pnl']:>+12,.2f}")
+        print(f"  Realised P&L     : ₹{s['realised_pnl']:>+12,.2f}")
+        print(f"  Total P&L        : ₹{s['total_pnl']:>+12,.2f}")
+        if s["halted"]:
+            print("  ⛔ HALTED: Daily loss limit breached")
+        print("─" * 64)
         if s["open_positions"]:
-            print(f"  {'Symbol':<12} {'Qty':>8} {'Entry':>8} {'LTP':>8} "
-                  f"{'Unreal P&L':>12} {'SL':>8} {'TP':>8}")
-            print("  " + "-" * 60)
+            print(f"  {'Symbol':<12} {'Qty':>8} {'Entry':>8} {'LTP':>8} {'Unreal P&L':>12} {'Charges':>8}")
             for sym, p in s["open_positions"].items():
                 sign = "+" if p["unrealised_pnl"] >= 0 else ""
-                print(f"  {sym:<12} {p['qty']:>8.2f} {p['entry_price']:>8.2f} "
-                      f"{p['current_price']:>8.2f} "
-                      f"{sign}{p['unrealised_pnl']:>11,.2f} "
-                      f"{p['stop_loss']:>8.2f} {p['take_profit']:>8.2f}")
+                print(f"  {sym:<12} {p['qty']:>8.0f} {p['entry_price']:>8.2f} "
+                      f"{p['current_price']:>8.2f} {sign}{p['unrealised_pnl']:>11,.2f} "
+                      f"₹{p['charges_paid']:>7.2f}")
         else:
             print("  No open positions.")
-        print("\u2500" * 62)
-        print(f"  Completed trades : {s['n_trades']}   "
-              f"Orders placed : {s['n_orders']}")
-        print("\u2550" * 62)
+        print("─" * 64)
+        print(f"  Completed trades : {s['n_trades']}   Orders placed : {s['n_orders']}")
+        print("═" * 64)
 
     def print_trade_report(self):
-        """Pretty-print trade performance report."""
         r = self.trade_report()
-        # ... (truncated)
-        print("\u2550" * 62)
+        if "message" in r:
+            print(f"\n  {r['message']}")
+            return
+        print("\n" + "═" * 64)
+        print(f"  TRADE REPORT  ({r['total_trades']} trades)")
+        print("═" * 64)
+        print(f"  Win Rate  : {r['win_rate_pct']:.1f}%  ({r['winning_trades']}W / {r['losing_trades']}L)")
+        print(f"  Avg Win   : ₹{r['avg_win']:+,.2f}    Avg Loss : ₹{r['avg_loss']:+,.2f}")
+        print(f"  Best      : ₹{r['best_trade']:+,.2f}    Worst    : ₹{r['worst_trade']:+,.2f}")
+        print(f"  Profit Factor : {r['profit_factor']:.2f}")
+        print(f"  Net P&L   : ₹{r['net_pnl']:+,.2f}")
+        print(f"  Total Charges : ₹{r['total_charges_all']:,.2f}  "
+              f"(entry=₹{r['total_charges_entry']:,.2f}  exit=₹{r['total_charges_exit']:,.2f})")
+        print("═" * 64)
 
     def get_order(self, order_id: str) -> Optional[OrderRecord]:
         for o in self.order_history:
@@ -640,85 +578,7 @@ class FakeBroker(Broker):
         return None
 
     def sync_orders(self):
-        pass # Simple broker fills instantly
-
-    # ═══════════════════════════════════════════════════════════════════════════
-    #  Persistence
-    # ═══════════════════════════════════════════════════════════════════════════
-
-    def _save(self):
-        """Schedule a background save if not already pending."""
-        if not self._save_pending:
-            self._save_pending = True
-            self._save_executor.submit(self._do_save)
-
-    def _do_save(self):
-        """Actual disk I/O performed in a background thread."""
-        try:
-            with self._lock:
-                port = {
-                    "initial_balance": self.initial_balance,
-                    "cash":            self.cash,
-                    "realised_pnl":    self.realised_pnl,
-                    "day_start_equity": self._day_start_equity,
-                    "today":           self._today,
-                    "open_positions":  {
-                        sym: p.to_dict()
-                        for sym, p in self._open_positions.items()
-                    },
-                }
-                trade_log = [t.to_dict() for t in self.trade_log]
-                order_history = [o.to_dict() for o in self.order_history]
-                statements = [s.to_dict() for s in self.statements]
-
-            # Write outside the lock as much as possible, though the data is now copied
-            self._write_json("portfolio.json", port)
-            self._write_json("trade_log.json", trade_log)
-            self._write_json("order_log.json", order_history)
-            self._write_json("statement.json", statements)
-            # logger.debug(f"Background save completed to '{self.data_dir}'")
-        except PermissionError as exc:
-            logger.error(
-                f"FATAL: Permission denied writing to '{self.data_dir}'. "
-                f"Run: 'sudo chmod -R 777 {self.data_dir}' on host. | {exc}"
-            )
-        except Exception as exc:
-            logger.error(f"Background save failed: {exc}")
-        finally:
-            self._save_pending = False
-
-    def _restore(self):
-        """Reload broker state from JSON files if they exist."""
-        port_path = os.path.join(self.data_dir, "portfolio.json")
-        if not os.path.exists(port_path):
-            return
-        try:
-            port             = self._read_json("portfolio.json")
-            self.initial_balance = port.get("initial_balance", self.initial_balance)
-            self.cash           = port.get("cash", self.initial_balance)
-            self.realised_pnl   = port.get("realised_pnl", 0.0)
-            self._day_start_equity = port.get("day_start_equity", self.initial_balance)
-            self._today         = port.get("today", self._today)
-
-            for sym, pd_ in port.get("open_positions", {}).items():
-                self._open_positions[sym] = Position(**pd_)
-
-            trades = self._read_json("trade_log.json") or []
-            self.trade_log = [OrderRecord(**t) for t in trades]
-
-            orders = self._read_json("order_log.json") or []
-            self.order_history = [OrderRecord(**o) for o in orders]
-
-            stmts = self._read_json("statement.json") or []
-            self.statements = [AccountStatement(**s) for s in stmts]
-
-            logger.success(
-                f"[RESUMED] State restored \u2014 balance: \u20b9{self.cash:,.2f}  "
-                f"equity: \u20b9{self.equity():,.2f}  "
-                f"trades: {len(self.trade_log)}"
-            )
-        except Exception as exc:
-            logger.error(f"Restore failed (starting fresh): {exc}")
+        pass   # FakeBroker fills are synchronous
 
     @property
     def open_positions(self) -> Dict[str, Position]:
@@ -731,8 +591,6 @@ class FakeBroker(Broker):
     @cash.setter
     def cash(self, value: float):
         self._cash = value
-        self._save()
-
 
     @property
     def initial_balance(self) -> float:
@@ -742,16 +600,150 @@ class FakeBroker(Broker):
     def initial_balance(self, value: float):
         self._initial_balance = value
 
+    # ── Risk guards ───────────────────────────────────────────────────────────
 
-    def _snapshot(self, event: str):
+    def _check_buy_risk(self, symbol: str, price: float, kelly_fraction: float) -> Optional[str]:
+        if self._halted:
+            return "Trading halted — daily loss limit breached"
+        if symbol in self._open_positions:
+            return f"Already holding position in {symbol}"
+        if len(self._open_positions) >= cfg.risk.max_concurrent_trades:
+            return f"Max concurrent positions reached ({cfg.risk.max_concurrent_trades})"
+
         eq  = self.equity()
-        day = self._now()[:10]
+        # Scale capital base if MTF enabled
+        eff_eq   = eq * cfg.risk.mtf_multiplier if cfg.risk.mtf_enable else eq
+        eff_cash = self._cash * cfg.risk.mtf_multiplier if cfg.risk.mtf_enable else self._cash
+        
+        pos = eff_eq * kelly_fraction
+        if pos > eff_cash:
+            return f"Insufficient cash (effective: ₹{eff_cash:,.2f}) for position ₹{pos:,.2f}"
 
+        # ── Leverage cap: enforce real broker intraday margin limit ───────────
+        projected_margin = self.used_margin() + pos
+        max_margin       = eq * cfg.risk.max_intraday_leverage
+        if projected_margin > max_margin:
+            return (
+                f"Leverage cap: projected margin ₹{projected_margin:,.0f} > "
+                f"max ₹{max_margin:,.0f} ({cfg.risk.max_intraday_leverage:.0f}× equity)"
+            )
+
+        # ── Per-trade size cap ────────────────────────────────────────────────
+        max_single = eq * cfg.risk.per_trade_limit
+        if pos > max_single:
+            return (
+                f"Per-trade limit: ₹{pos:,.0f} > max ₹{max_single:,.0f} "
+                f"({cfg.risk.per_trade_limit*100:.0f}% of equity)"
+            )
+
+        if pos <= 0:
+            return "Position size is zero or negative"
+        return None
+
+    def _check_daily_loss(self):
+        """Halt trading if daily loss exceeds configured limit."""
+        eq  = self.equity()
+        day = Broker._now()[:10]
         if day != self._today:
             self._day_start_equity = eq
             self._today = day
+            self._halted = False
+            return
+        day_return = (eq - self._day_start_equity) / self._day_start_equity
+        if day_return < -cfg.risk.daily_loss_limit:
+            self._halted = True
+            logger.warning(
+                f"⛔ CIRCUIT BREAKER: daily loss {day_return*100:.2f}% "
+                f"exceeded limit {cfg.risk.daily_loss_limit*100:.1f}%. Trading halted."
+            )
 
-        stmt = AccountStatement(
+    # ── Persistence ───────────────────────────────────────────────────────────
+
+    def _save(self):
+        if not self._save_pending:
+            self._save_pending = True
+            self._save_executor.submit(self._do_save)
+
+    def _do_save(self):
+        try:
+            with self._lock:
+                port = {
+                    "initial_balance":  self.initial_balance,
+                    "cash":             self._cash,
+                    "realised_pnl":     self.realised_pnl,
+                    "day_start_equity": self._day_start_equity,
+                    "today":            self._today,
+                    "halted":           self._halted,
+                    "open_positions":   {s: p.to_dict() for s, p in self._open_positions.items()},
+                }
+                trade_log     = [t.to_dict() for t in self.trade_log]
+                order_history = [o.to_dict() for o in self.order_history]
+                statements    = [s.to_dict() for s in self.statements]
+
+            self._write_json("portfolio.json",  port)
+            self._write_json("trade_log.json",  trade_log)
+            self._write_json("order_log.json",  order_history)
+            self._write_json("statement.json",  statements)
+        except PermissionError as exc:
+            logger.error(f"Permission denied writing to '{self.data_dir}': {exc}")
+        except Exception as exc:
+            logger.error(f"Background save failed: {exc}")
+        finally:
+            self._save_pending = False
+
+    def _restore(self):
+        port_path = os.path.join(self.data_dir, "portfolio.json")
+        if not os.path.exists(port_path):
+            return
+        try:
+            port = self._read_json("portfolio.json")
+            self._initial_balance  = port.get("initial_balance", self._initial_balance)
+            self._cash             = port.get("cash",            self._initial_balance)
+            self.realised_pnl      = port.get("realised_pnl",    0.0)
+            self._day_start_equity = port.get("day_start_equity", self._initial_balance)
+            self._today            = port.get("today",            self._today)
+            self._halted           = port.get("halted",           False)
+
+            for sym, pd_ in port.get("open_positions", {}).items():
+                # Handle legacy data that used 'brokerage_in' instead of 'charges_in'
+                if "brokerage_in" in pd_ and "charges_in" not in pd_:
+                    pd_["charges_in"] = pd_.pop("brokerage_in")
+                self._open_positions[sym] = Position(**pd_)
+
+            trades = self._read_json("trade_log.json") or []
+            self.trade_log = [self._load_order(t) for t in trades]
+
+            orders = self._read_json("order_log.json") or []
+            self.order_history = [self._load_order(o) for o in orders]
+
+            stmts = self._read_json("statement.json") or []
+            self.statements = [AccountStatement(**s) for s in stmts]
+
+            logger.info(
+                f"[RESUMED] cash=₹{self._cash:,.2f}  equity=₹{self.equity():,.2f}  "
+                f"trades={len(self.trade_log)}"
+            )
+        except Exception as exc:
+            logger.error(f"Restore failed (starting fresh): {exc}")
+
+    @staticmethod
+    def _load_order(d: dict) -> OrderRecord:
+        """Load an OrderRecord, migrating legacy field names gracefully."""
+        # Map legacy 'brokerage' single float → charges_total
+        if "brokerage" in d and "charges_total" not in d:
+            d["charges_total"] = d.pop("brokerage")
+        # Remove unknown fields
+        valid = {f.name for f in OrderRecord.__dataclass_fields__.values()}  # type: ignore
+        clean = {k: v for k, v in d.items() if k in valid}
+        return OrderRecord(**clean)
+
+    def _snapshot(self, event: str):
+        eq  = self.equity()
+        day = Broker._now()[:10]
+        if day != self._today:
+            self._day_start_equity = eq
+            self._today = day
+        self.statements.append(AccountStatement(
             timestamp    = Broker._now(),
             event        = event,
             cash         = self._cash,
@@ -761,8 +753,7 @@ class FakeBroker(Broker):
             realised_pnl = self.realised_pnl,
             n_positions  = len(self._open_positions),
             day_pnl      = eq - self._day_start_equity,
-        )
-        self.statements.append(stmt)
+        ))
 
     def _write_json(self, filename: str, data):
         path = os.path.join(self.data_dir, filename)
@@ -776,240 +767,195 @@ class FakeBroker(Broker):
         with open(path) as f:
             return json.load(f)
 
-    def _check_buy_risk(
-        self, symbol: str, price: float, kelly_fraction: float
-    ) -> Optional[str]:
-        """Return rejection reason string, or None if all checks pass."""
-        if symbol in self._open_positions:
-            return f"Already holding position in {symbol}"
-        if len(self._open_positions) >= self.max_positions:
-            return f"Max positions reached ({self.max_positions})"
-        eq  = self.equity()
-        pos = eq * kelly_fraction
-        if pos > self._cash:
-            return (
-                f"Insufficient cash \u20b9{self._cash:,.2f} for "
-                f"position \u20b9{pos:,.2f}"
-            )
-        if pos <= 0:
-            return "Position size is zero or negative"
-        return None
-
     def _round_to_tick(self, price: float) -> float:
-        """Round price to the nearest tick size (e.g. 0.05)."""
-        if not price or self.TICK_SIZE <= 0:
+        ts = cfg.model.tick_size
+        if not price or ts <= 0:
             return price
-        return round(round(price / self.TICK_SIZE) * self.TICK_SIZE, 2)
+        return round(round(price / ts) * ts, 2)
 
     def _simulate_latency(self):
-        """Sleep for a random amount of time to simulate API latency."""
         if cfg.broker.live_trade:
-            return  # NEVER sleep in live mode
-        if self.LATENCY_SIM:
-            ms = random.randint(self.LATENCY_MIN, self.LATENCY_MAX)
-            time.sleep(ms / 1000.0)
+            return
+        ms = random.randint(cfg.sim.latency_min_ms, cfg.sim.latency_max_ms)
+        time.sleep(ms / 1000.0)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-#  SmartAPIBroker (Angel One / SmartAPI)
+#  SmartAPIBroker — live Angel One trading
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class SmartAPIBroker(Broker):
     """
     Live trading broker using Angel One SmartAPI.
-    
-    Implements the full Broker interface with real authentication and
-    order placement.
+    Only instantiated when cfg.broker.live_trade=True.
     """
 
     def __init__(self):
-        self._cash:          float               = 0.0
-        self._initial_balance: float             = 0.0
-        self._open_positions: Dict[str, Position] = {}
-        self._token_map:      Dict[str, str]      = {}
-        self._smart_connect = None
-        self._authenticated = False
+        self._cash:             float                  = 0.0
+        self._initial_balance:  float                  = 0.0
+        self._open_positions:   Dict[str, Position]    = {}
+        self._token_map:        Dict[str, str]         = {}
+        self._smart_connect     = None
+        self._authenticated     = False
 
         self._connect()
         self._fetch_tokens()
         self._sync_portfolio()
 
-        logger.success(f"SmartAPIBroker initialized for client {cfg.broker.client_id}")
-
-    def _fetch_tokens(self):
-        """Pre-fetch symbol tokens for all watchlist symbols."""
-        if not self._authenticated: return
-        
-        try:
-            # We fetch tokens for everything in our watchlist
-            from data.feed import NSELiveFeed # circular import hazard check
-            symbols = NSELiveFeed.resolve_watchlist()
-            
-            logger.info(f"Fetching SmartAPI tokens for {len(symbols)} symbols...")
-            for sym in symbols:
-                # Angel one uses -EQ suffix for equity
-                tsym = f"{sym}-EQ"
-                res = self._smart_connect.searchScrip(exchange="NSE", searchscrip=tsym)
-                if res['status'] and res['data']:
-                    # Take the first exact match
-                    for item in res['data']:
-                        if item['symbol'] == tsym:
-                            self._token_map[sym] = item['symboltoken']
-                            break
-            
-            logger.debug(f"Token map ready: {self._token_map}")
-        except Exception as exc:
-            logger.error(f"Token fetch failed: {exc}")
+        logger.info(f"SmartAPIBroker initialized — client {cfg.broker.client_id}")
 
     def _connect(self):
-        """Perform TOTP login and session generation."""
         try:
             import pyotp
             from SmartApi import SmartConnect
-            
             self._smart_connect = SmartConnect(api_key=cfg.broker.api_key)
             totp = pyotp.TOTP(cfg.broker.totp_secret).now()
-            
             data = self._smart_connect.generateSession(
-                cfg.broker.client_id, 
-                cfg.broker.password, 
-                totp
+                cfg.broker.client_id, cfg.broker.password, totp
             )
-            
-            if data['status']:
+            if data["status"]:
                 self._authenticated = True
-                logger.info("SmartAPI session generated successfully.")
+                logger.info("SmartAPI session established")
             else:
-                raise RuntimeError(f"SmartAPI login failed: {data['message']}")
-                
+                raise RuntimeError(f"SmartAPI login failed: {data.get('message')}")
         except ImportError:
-            logger.error("smartapi-python or pyotp not installed. Run: pip install -r requirements.txt")
+            logger.error("smartapi-python or pyotp not installed")
             raise
         except Exception as exc:
             logger.error(f"SmartAPI connection failed: {exc}")
             raise
 
-    def _sync_portfolio(self):
-        """Fetch real account balance and positions from Angel One."""
-        if not self._authenticated: return
-
+    def _fetch_tokens(self):
+        if not self._authenticated:
+            return
         try:
-            # 1. Fetch Balance (RMS)
+            from data.feed import NSELiveFeed
+            symbols = NSELiveFeed.resolve_watchlist()
+            for sym in symbols:
+                tsym = f"{sym}-EQ"
+                res  = self._smart_connect.searchScrip(exchange="NSE", searchscrip=tsym)
+                if res["status"] and res["data"]:
+                    for item in res["data"]:
+                        if item["symbol"] == tsym:
+                            self._token_map[sym] = item["symboltoken"]
+                            break
+        except Exception as exc:
+            logger.error(f"Token fetch failed: {exc}")
+
+    def _sync_portfolio(self):
+        if not self._authenticated:
+            return
+        try:
             rms = self._smart_connect.rmsLimit()
-            if rms['status']:
-                self._cash = float(rms['data']['net'])
+            if rms["status"]:
+                self._cash = float(rms["data"]["net"])
                 if self._initial_balance == 0:
                     self._initial_balance = self._cash
-
-            # 2. Fetch Positions
             pos_data = self._smart_connect.position()
-            if pos_data['status']:
-                new_positions = {}
-                for p in pos_data['data'] or []:
-                    if int(p['netqty']) != 0:
-                        symbol = p['tradingsymbol'].replace("-EQ", "")
-                        new_positions[symbol] = Position(
-                            symbol      = symbol,
-                            qty         = float(p['netqty']),
-                            entry_price = float(p['avgprice']),
-                            entry_time  = Broker._now(),
-                            stop_loss   = 0.0, 
-                            take_profit = 0.0,
-                            entry_value = float(p['netqty']) * float(p['avgprice']),
-                            brokerage_in= 0.0,
-                            current_price= float(p['ltp']),
-                            broker_token = p['symboltoken'],
-                            broker_symbol = p['tradingsymbol']
+            if pos_data["status"]:
+                new_pos = {}
+                for p in pos_data["data"] or []:
+                    if int(p["netqty"]) != 0:
+                        sym = p["tradingsymbol"].replace("-EQ", "")
+                        new_pos[sym] = Position(
+                            symbol       = sym,
+                            qty          = float(p["netqty"]),
+                            entry_price  = float(p["avgprice"]),
+                            entry_time   = Broker._now(),
+                            stop_loss    = 0.0,
+                            take_profit  = 0.0,
+                            entry_value  = float(p["netqty"]) * float(p["avgprice"]),
+                            charges_in   = 0.0,
+                            current_price= float(p["ltp"]),
+                            broker_token = p["symboltoken"],
+                            broker_symbol= p["tradingsymbol"],
                         )
-                self._open_positions = new_positions
-                
+                self._open_positions = new_pos
         except Exception as exc:
             logger.error(f"Portfolio sync failed: {exc}")
 
-    def place_buy(self, symbol: str, price: float, kelly_fraction: float, 
-                  stop_loss: float, take_profit: float, 
+    def place_buy(self, symbol: str, price: float, kelly_fraction: float,
+                  stop_loss: float, take_profit: float,
                   confidence: float = 0.0, pred_return: float = 0.0) -> OrderRecord:
-        """Place a live market BUY order via SmartAPI."""
         if not self._authenticated:
-            return OrderRecord(Broker._new_id(), symbol, "BUY", 0, price, "REJECTED", Broker._now(), reject_reason="Not authenticated")
-            
+            return self._reject(symbol, "BUY", price, "Not authenticated")
         token = self._token_map.get(symbol)
         if not token:
-            return OrderRecord(Broker._new_id(), symbol, "BUY", 0, price, "REJECTED", Broker._now(), reject_reason=f"Token not found for {symbol}")
-
-        equity = self.equity()
-        qty = int((equity * kelly_fraction) / price)
+            return self._reject(symbol, "BUY", price, f"Token not found for {symbol}")
+        qty = int((self.equity() * kelly_fraction) / price)
         if qty <= 0:
-            return OrderRecord(Broker._new_id(), symbol, "BUY", 0, price, "REJECTED", Broker._now(), reject_reason="Qty 0")
-
-        tsym = f"{symbol}-EQ"
+            return self._reject(symbol, "BUY", price, "Qty 0")
         params = {
-            "variety": "NORMAL",
-            "tradingsymbol": tsym,
-            "symboltoken": token,
-            "transactiontype": "BUY",
-            "exchange": "NSE",
-            "ordertype": "MARKET",
-            "producttype": "DELIVERY",
-            "duration": "DAY",
-            "quantity": str(qty)
+            "variety": "NORMAL", "tradingsymbol": f"{symbol}-EQ",
+            "symboltoken": token, "transactiontype": "BUY",
+            "exchange": "NSE", "ordertype": "MARKET",
+            "producttype": "MIS", "duration": "DAY", "quantity": str(qty),
         }
-
         try:
             res = self._smart_connect.placeOrder(params)
             if res:
-                logger.success(f"[[LIVE TRADE]] BUY Filled: {symbol} x {qty} | OrderID: {res}")
-                return OrderRecord(
-                    order_id=str(res), symbol=symbol, side="BUY", qty=float(qty), 
+                charges = calculate_indian_charges(qty=qty, price=price, is_buy=True, is_intraday=True)
+                logger.info(f"[LIVE] BUY Filled: {symbol} ×{qty}  charges=₹{charges.total:.2f}  OrderID={res}")
+                o = OrderRecord(
+                    order_id=str(res), symbol=symbol, side="BUY", qty=float(qty),
                     order_price=price, fill_price=price, status="FILLED",
                     placed_at=Broker._now(), fill_time=Broker._now(),
-                    confidence=confidence, pred_return=pred_return
+                    confidence=confidence, pred_return=pred_return,
+                    kelly_fraction=kelly_fraction,
+                    charges_total=charges.total, charges_brokerage=charges.brokerage,
+                    charges_stt=charges.stt, charges_exchange=charges.exchange_fees,
+                    charges_gst=charges.gst, charges_sebi=charges.sebi_fees,
+                    charges_stamp=charges.stamp_duty,
                 )
-            else:
-                raise RuntimeError("Empty response from placeOrder")
+                return o
+            raise RuntimeError("Empty response from placeOrder")
         except Exception as exc:
             logger.error(f"Live BUY failed for {symbol}: {exc}")
-            return OrderRecord(Broker._new_id(), symbol, "BUY", float(qty), price, "REJECTED", Broker._now(), reject_reason=str(exc))
+            return self._reject(symbol, "BUY", price, str(exc))
 
     def place_cover(self, symbol: str, price: float, reason: str = "SIGNAL") -> OrderRecord:
-        """Place a live market SELL/COVER order via SmartAPI."""
         if not self._authenticated:
-            return OrderRecord(Broker._new_id(), symbol, "COVER", 0, price, "REJECTED", Broker._now(), reject_reason="Not authenticated")
-
+            return self._reject(symbol, "COVER", price, "Not authenticated")
         pos = self._open_positions.get(symbol)
         if not pos:
-            return OrderRecord(Broker._new_id(), symbol, "COVER", 0, price, "REJECTED", Broker._now(), reject_reason="No open position")
-
+            return self._reject(symbol, "COVER", price, "No open position")
         params = {
             "variety": "NORMAL",
             "tradingsymbol": pos.broker_symbol or f"{symbol}-EQ",
-            "symboltoken": pos.broker_token or self._token_map.get(symbol),
-            "transactiontype": "SELL",
-            "exchange": "NSE",
-            "ordertype": "MARKET",
-            "producttype": "DELIVERY",
-            "duration": "DAY",
-            "quantity": str(int(pos.qty))
+            "symboltoken": pos.broker_token or self._token_map.get(symbol, ""),
+            "transactiontype": "SELL", "exchange": "NSE",
+            "ordertype": "MARKET", "producttype": "MIS",
+            "duration": "DAY", "quantity": str(int(pos.qty)),
         }
-
         if not params["symboltoken"]:
-            return OrderRecord(Broker._new_id(), symbol, "COVER", 0, price, "REJECTED", Broker._now(), reject_reason="Token missing")
-
+            return self._reject(symbol, "COVER", price, "Token missing")
         try:
             res = self._smart_connect.placeOrder(params)
             if res:
-                logger.success(f"[[LIVE TRADE]] COVER Filled: {symbol} x {pos.qty} | OrderID: {res}")
+                charges = calculate_indian_charges(qty=pos.qty, price=price, is_buy=False, is_intraday=True)
+                logger.info(f"[LIVE] COVER Filled: {symbol} ×{pos.qty}  charges=₹{charges.total:.2f}  OrderID={res}")
                 return OrderRecord(
-                    order_id=str(res), symbol=symbol, side="COVER", qty=pos.qty, 
+                    order_id=str(res), symbol=symbol, side="COVER", qty=pos.qty,
                     order_price=price, fill_price=price, status="FILLED",
                     placed_at=Broker._now(), fill_time=Broker._now(),
-                    reject_reason=reason
+                    exit_reason=reason,
+                    charges_total=charges.total, charges_brokerage=charges.brokerage,
+                    charges_stt=charges.stt, charges_exchange=charges.exchange_fees,
+                    charges_gst=charges.gst, charges_sebi=charges.sebi_fees,
+                    charges_stamp=charges.stamp_duty,
                 )
-            else:
-                raise RuntimeError("Empty response from placeOrder")
+            raise RuntimeError("Empty response from placeOrder")
         except Exception as exc:
             logger.error(f"Live COVER failed for {symbol}: {exc}")
-            return OrderRecord(Broker._new_id(), symbol, "COVER", pos.qty, price, "REJECTED", Broker._now(), reject_reason=str(exc))
+            return self._reject(symbol, "COVER", price, str(exc))
+
+    @staticmethod
+    def _reject(sym: str, side: str, price: float, reason: str) -> OrderRecord:
+        return OrderRecord(
+            order_id=Broker._new_id(), symbol=sym, side=side, qty=0.0,
+            order_price=price, status="REJECTED", placed_at=Broker._now(),
+            reject_reason=reason,
+        )
 
     def equity(self) -> float:
         return self._cash + sum(p.market_value() for p in self._open_positions.values())
@@ -1021,17 +967,22 @@ class SmartAPIBroker(Broker):
     @property
     def cash(self) -> float:
         return self._cash
-    
+
     @property
     def initial_balance(self) -> float:
         return self._initial_balance
 
     def mark_to_market(self, prices: Dict[str, float]):
-        """Live feed handles price updates, but we can also sync from broker."""
         self._sync_portfolio()
 
     def print_portfolio(self):
-        logger.info(f"[[LIVE]] Account Equity: \u20b9{self.equity():,.2f}")
+        logger.info(f"[LIVE] Equity: ₹{self.equity():,.2f}  Cash: ₹{self._cash:,.2f}")
 
     def print_trade_report(self):
         pass
+
+    def get_order(self, order_id: str) -> Optional[OrderRecord]:
+        return None
+
+    def sync_orders(self):
+        self._sync_portfolio()

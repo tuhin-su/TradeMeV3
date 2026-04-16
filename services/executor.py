@@ -142,11 +142,28 @@ class Executor:
 
             print("\n" + "═" * 72)
             print("  TRADEME  –  LIVE TRADING LOOP")
-            print(f"  Mode     : {self.feed.mode.upper()}")
-            print(f"  Symbols  : {self.feed.symbols}")
-            print(f"  Capital  : ₹{self.broker.initial_balance:,.0f}  |  Max hold: {self.max_hold_bars} bars")
-            print(f"  Gates    : conf≥{self.engine.confidence_gate*100:.0f}%  ret≥{self.engine.pred_return_gate*100:.1f}%")
+            
+            # ── Mode identification ───────────────────────────────────────────
+            is_live_trade = cfg.broker.live_trade
+            trade_mode = "🔴 REAL MONEY (SmartAPI)" if is_live_trade else "🟡 PAPER TRADING (FakeBroker)"
+            feed_mode  = self.feed.mode.upper()
+            
+            print(f"  Trade Mode : {trade_mode}")
+            print(f"  Feed Mode  : {feed_mode}")
+            print(f"  Symbols    : {self.feed.symbols}")
+            
+            cap_str = f"₹{self.broker.initial_balance:,.0f}"
+            if cfg.risk.mtf_enable:
+                cap_str += f" (MTF: ₹{self.broker.initial_balance * cfg.risk.mtf_multiplier:,.0f})"
+                
+            print(f"  Capital    : {cap_str}  |  Max hold: {self.max_hold_bars} bars")
+            print(f"  Gates      : conf≥{self.engine.confidence_gate*100:.0f}%  ret≥{self.engine.pred_return_gate*100:.1f}%")
             print("═" * 72 + "\n")
+
+            if is_live_trade:
+                _log.warning("!!! REAL MONEY TRADING ENABLED !!!")
+                _log.warning("Trades WILL be executed on your broker account.")
+                time.sleep(2)  # Give user time to see the warning
 
             publish("pipeline.start", {"event": "executor_started", "ts": self._now(),
                                        "mode": self.feed.mode, "symbols": self.feed.symbols})
@@ -199,6 +216,11 @@ class Executor:
         """
         current_equity = self.broker.equity()
         current_cash   = self.broker.cash
+
+        # ── MTF Scaling (Margin Trade Funding) ────────────────────────────────
+        if cfg.risk.mtf_enable:
+            current_equity *= cfg.risk.mtf_multiplier
+            current_cash   *= cfg.risk.mtf_multiplier
         
         # 0. Sync Broker orders (check PENDING → FILLED)
         self.broker.sync_orders()
@@ -378,7 +400,16 @@ def _load_symbols(watchlist_path: str) -> List[str]:
     try:
         with open(watchlist_path) as fh:
             data = json.load(fh)
-        return list({item.get("name", item.get("symbol", "")).replace("-EQ", "") for item in data})
+        symbols = list({item.get("name", item.get("symbol", "")).replace("-EQ", "") for item in data})
+        
+        if cfg.app.etf_only:
+            # Simple heuristic: ETFs usually contain BEES, ETF, or specific indices like NIFTY/BANKNIFTY
+            # For production, we recommend tagging them in watchlist.json
+            etfs = [s for s in symbols if any(x in s.upper() for x in ["BEES", "ETF", "NIFTY", "BANKNIFTY", "CPSE", "SETF"])]
+            _log.info(f"ETF_ONLY=true: filtered {len(symbols)} -> {len(etfs)} symbols")
+            return etfs
+            
+        return symbols
     except Exception as exc:
         _log.error(f"Watchlist load failed: {exc}")
         return []
@@ -386,8 +417,7 @@ def _load_symbols(watchlist_path: str) -> List[str]:
 
 def _parse_args():
     p = argparse.ArgumentParser(description="TradeME Executor")
-    p.add_argument("--live",      action="store_true",  help="Use live Yahoo Finance feed (default)")
-    p.add_argument("--replay",    action="store_true",  help="Replay historical data from CSV")
+    p.add_argument("--replay",    action="store_true",  help="Use historical replay mode (default=live)")
     p.add_argument("--speed",     type=float, default=50.0, help="Replay bars/sec")
     p.add_argument("--max-bars",  type=int,   default=500,  help="Stop after N bars (0=unlimited)")
     p.add_argument("--balance",   type=float, default=cfg.model.initial_balance)
@@ -398,6 +428,7 @@ def _parse_args():
     p.add_argument("--max-hold",  type=int,   default=cfg.model.hold_bars)
     p.add_argument("--data-dir",  default="broker_data")
     p.add_argument("--replay-csv",default=cfg.app.data_export_path)
+    p.add_argument("--replay-day", default=None, help="Replay specific date YYYY-MM-DD (default: most recent day in CSV)")
     p.add_argument("--fresh",     action="store_true",  help="Wipe broker state")
     return p.parse_args()
 
@@ -429,11 +460,21 @@ def main():
         _log.info("Simple paper trading mode — Initializing FakeBroker ...")
         broker = FakeBroker(initial_balance=args.balance, data_dir=args.data_dir)
 
+    # ── Startup Identify ──────────────────────────────────────────────────────
+    is_live_trade = cfg.broker.live_trade
+    trade_mode    = "🔴 REAL MONEY" if is_live_trade else "🟡 PAPER TRADING"
+    feed_mode     = "REPLAY" if args.replay else "LIVE"
+
+    print("\n" + "─" * 40)
+    print(f"  INITIALIZING: {trade_mode} ({feed_mode} FEED)")
+    print("─" * 40 + "\n")
+
     feed   = NSELiveFeed(
         symbols=symbols,
         mode="replay" if args.replay else "live",
         replay_csv=args.replay_csv,
         replay_speed=args.speed,
+        replay_day=getattr(args, "replay_day", None),
     )
 
     executor = Executor(

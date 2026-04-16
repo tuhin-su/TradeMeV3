@@ -1,6 +1,9 @@
 import time
 import pandas as pd
-import exchange_calendars as xcals
+try:
+    import exchange_calendars as xcals
+except ImportError:
+    xcals = None
 from datetime import datetime, time as dtime, timedelta
 import pytz
 from utils.logger import Logger

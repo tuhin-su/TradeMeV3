@@ -266,6 +266,7 @@ class NSELiveFeed:
         history_bars:  int       = 60,
         replay_csv:    str       = "data_sheet.csv",
         replay_speed:  float     = 1.0,
+        replay_day:    str       = None,   # "YYYY-MM-DD" or None for most recent
         granularity:   str       = None,
         ticker_map:    Dict[str, str] = None,
     ):
@@ -276,6 +277,7 @@ class NSELiveFeed:
         self.history_bars = history_bars
         self.replay_csv   = replay_csv
         self.replay_speed = replay_speed
+        self.replay_day   = replay_day
         self.granularity  = granularity or cfg.app.bar_granularity
 
         if not self.symbols and self.mode == "live":
@@ -533,9 +535,16 @@ class NSELiveFeed:
     def _replay_stream(self) -> Iterator[dict]:
         """
         Stream historical bars from CSV in chronological order.
-        Computes all indicators from the rolling per-symbol history so the
-        bar dict is identical in schema to what the live feed produces.
+
+        Day-scoped replay:
+          Only bars within NSE trading hours (09:15–15:30 IST) are emitted.
+          This means one full run covers ONE real trading day of data, making
+          win-rate and return metrics directly comparable to a live session.
+
+          By default (replay_day=None) we replay the MOST RECENT trading day
+          present in the CSV. Set replay_day="YYYY-MM-DD" to pick a specific day.
         """
+        import pytz
         logger.info(f"Replay mode — loading {self.replay_csv} …")
 
         df_all = pd.read_csv(self.replay_csv)
@@ -543,15 +552,41 @@ class NSELiveFeed:
         df_all.sort_values("datetime", inplace=True)
         df_all.reset_index(drop=True, inplace=True)
 
-        # Filter to requested symbols
         if self.symbols:
             df_all = df_all[df_all["symbol"].isin(self.symbols)]
 
-        total = len(df_all)
-        logger.info(f"  {total:,} bars to replay across {df_all['symbol'].nunique()} symbols")
+        # ── Filter to NSE trading hours (09:15–15:30 IST) ────────────────────
+        ist = pytz.timezone("Asia/Kolkata")
+        dt_ist = df_all["datetime"].dt.tz_convert(ist)
+        market_open  = pd.Timestamp("09:15", tz=ist).time()
+        market_close = pd.Timestamp("15:30", tz=ist).time()
+        in_session   = (dt_ist.dt.time >= market_open) & (dt_ist.dt.time <= market_close)
+        df_all = df_all[in_session].reset_index(drop=True)
 
-        # Group by timestamp for batch yielding
-        grouped = df_all.groupby("datetime")
+        # ── Scope to a single trading day ─────────────────────────────────────
+        replay_day = getattr(self, "replay_day", None)
+        if replay_day:
+            day_str  = str(replay_day)
+            df_day   = df_all[dt_ist.reindex(df_all.index).dt.date.astype(str) == day_str]
+            if df_day.empty:
+                logger.warning(f"No bars found for replay_day={day_str}. Using most recent day.")
+                replay_day = None
+            else:
+                df_all = df_day.reset_index(drop=True)
+
+        if replay_day is None:
+            # Use the most recent trading day in the CSV
+            most_recent_date = dt_ist.reindex(df_all.index).dt.date.max()
+            df_all = df_all[
+                dt_ist.reindex(df_all.index).dt.date == most_recent_date
+            ].reset_index(drop=True)
+            logger.info(f"Replaying most recent trading day: {most_recent_date}")
+
+        total = len(df_all)
+        n_sym = df_all["symbol"].nunique()
+        logger.info(f"  {total:,} bars to replay across {n_sym} symbols")
+
+        grouped   = df_all.groupby("datetime")
         sleep_time = 1.0 / max(self.replay_speed, 0.001)
 
         for dt, group in grouped:
@@ -559,7 +594,6 @@ class NSELiveFeed:
             for _, row in group.iterrows():
                 sym = row["symbol"]
 
-                # Maintain per-symbol rolling buffer
                 if sym not in self._history:
                     self._history[sym] = pd.DataFrame()
 
@@ -568,12 +602,10 @@ class NSELiveFeed:
                     [self._history[sym], new_row], ignore_index=True
                 ).tail(self.history_bars + 10)
 
-                # Recompute indicators on the buffer
                 buf = self._history[sym].copy()
                 buf = _build_indicators(buf)
                 self._history[sym] = buf
 
-                # Latest bar
                 bar = buf.iloc[-1].to_dict()
                 bar["symbol"] = sym
                 batch[sym] = bar

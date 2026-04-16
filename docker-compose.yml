@@ -14,6 +14,7 @@ x-app-base: &app-base
     - ./exports:/app/exports
     - ./models:/app/models
     - ./broker_data:/app/broker_data
+    - ./cache:/app/cache
   depends_on:
     postgres:
       condition: service_healthy
@@ -25,106 +26,81 @@ x-app-base: &app-base
       max-size: "50m"
       max-file: "5"
 
-# ── Services ──────────────────────────────────────────────────────────────────
 services:
 
-  # ── PostgreSQL ──────────────────────────────────────────────────────────────
   postgres:
     image: postgres:16-alpine
     container_name: trademe-postgres
-    hostname: trademe-db
     restart: unless-stopped
     networks:
       - trademe-net
-    # ports:
-    #   - "${DB_PORT:-5432}:5432"
     environment:
-      POSTGRES_USER: ${DB_USER}
+      POSTGRES_USER: ${DB_USER:-trader}
       POSTGRES_PASSWORD: ${DB_PASS}
-      POSTGRES_DB: ${DB_NAME}
+      POSTGRES_DB: ${DB_NAME:-trading}
       PGDATA: /var/lib/postgresql/data/pgdata
     volumes:
-      - ./pgdata:/var/lib/postgresql/data
+      - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: [ "CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}" ]
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-trader} -d ${DB_NAME:-trading}"]
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 20s
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "20m"
-        max-file: "3"
 
-  # ── RabbitMQ ────────────────────────────────────────────────────────────────
   rabbitmq:
     image: rabbitmq:3.13-management-alpine
     container_name: trademe-rabbitmq
-    hostname: trademe-mq
     restart: unless-stopped
     networks:
       - trademe-net
-    # ports:
-    #   - "${RABBITMQ_PORT:-5672}:5672"
-    #   - "${RABBITMQ_UI_PORT:-15672}:15672"
     environment:
-      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-trader}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS}
       RABBITMQ_DEFAULT_VHOST: /
     volumes:
-      - ./rabbitmq_data:/var/lib/rabbitmq
+      - rabbitmq_data:/var/lib/rabbitmq
     healthcheck:
-      test: [ "CMD", "rabbitmq-diagnostics", "ping" ]
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
       interval: 15s
       timeout: 10s
       retries: 5
       start_period: 30s
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "20m"
-        max-file: "3"
 
-  # ── Trading Executor ─────────────────────────────────────────────────────────
   executor:
     <<: *app-base
     container_name: trademe-executor
-    command: python main.py executor
+    # Replay the most recent trading day in data_sheet.csv at 50 bars/sec
+    # Remove --max-bars 0 for unlimited; use --live for real Yahoo Finance feed
+    command: python main.py executor --max-bars 0 --speed 50
     ports:
       - "${HEALTH_PORT:-8080}:8080"
     healthcheck:
-      test: [ "CMD", "curl", "-f", "http://localhost:8080/health" ]
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 60s
 
-  # ── Pipeline (data + training scheduler) ─────────────────────────────────────
   pipeline:
     <<: *app-base
     container_name: trademe-pipeline
+    # Runs daily at TARGET_HOUR:TARGET_MINUTE (default 15:31 IST, just after NSE close)
     command: python main.py pipeline --schedule
     ports:
       - "8081:8080"
     healthcheck:
-      test: [ "CMD", "curl", "-f", "http://localhost:8080/health" ]
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 60s
       timeout: 10s
       retries: 3
       start_period: 30s
 
-  # ── Telegram Worker (alerts forwarding) ──────────────────────────────────────
   telegram-worker:
     <<: *app-base
     container_name: trademe-telegram
-    command: python3 workers/telegram_worker.py
-    environment:
-      - PYTHONPATH=/app
-      - TZ=${TZ:-Asia/Kolkata}
-    restart: always
+    command: python main.py telegram-worker
 
-# ── Networks ──────────────────────────────────────────────────────────────────
 networks:
   trademe-net:
     driver: bridge
@@ -133,7 +109,3 @@ networks:
 volumes:
   pgdata:
   rabbitmq_data:
-  logs:
-  exports:
-  models:
-  broker_data:
