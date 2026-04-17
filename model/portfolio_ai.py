@@ -267,9 +267,15 @@ class PortfolioAI:
 
             score, breakdown = self._score_candidate(sig, bar)
             if score < self.min_buy_score:
-                decision.skipped.append(sym)
-                _log.info(f"[SKIP] {sym:<10} | Composite score low ({score:.3f}) < min={self.min_buy_score}")
-                continue
+                # ── NEUTRAL Regime Override ──
+                # If regime is NEUTRAL, we loosen the confidence gate from 0.35 to 0.30
+                # to allow more trades in sideways markets.
+                if decision.regime == "NEUTRAL" and sig.prob_buy >= 0.30:
+                    _log.info(f"[OVERRIDE] {sym:<10} | Score {score:.3f} low, but Neutral entry allowed (conf {sig.prob_buy:.2f})")
+                else:
+                    decision.skipped.append(sym)
+                    _log.info(f"[SKIP] {sym:<10} | Composite score low ({score:.3f}) < min={self.min_buy_score}")
+                    continue
 
             # Block new buys in BEAR regime unless score is very high
             if decision.regime == "BEAR" and score < 0.65:
@@ -382,10 +388,13 @@ class PortfolioAI:
         # Uses ATR to follow the price up. ATR-based exit is more robust than hard %.
         atr = float(bar.get("atr_14", 0))
         if atr > 0:
-            # Exit if price drops more than 2.0x ATR from the peak price
-            # This allows the stock "room to breathe" while locking in runners
-            if price < (pos.high_price - 2.0 * atr):
-                return "VOL_TRAILING_STOP"
+            # ── Hold Pacing Guard ──
+            # Only activate trailing stop after 5 bars to survive initial entry noise
+            if bars_held >= 5:
+                # Exit if price drops more than 3.0x ATR from the peak price
+                # This allows the stock "room to breathe" while locking in runners
+                if price < (pos.high_price - 3.0 * atr):
+                    return "VOL_TRAILING_STOP"
 
         # 5. Reality Guard: Inertia (Min Hold Bars)
         if bars_held < self.min_hold_bars:

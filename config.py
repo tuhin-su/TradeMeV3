@@ -214,10 +214,10 @@ class PortfolioConfig:
     target_deploy_pct:    float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_TARGET_DEPLOY_PCT", "0.80")))
     max_single_stock_pct: float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_MAX_SINGLE_STOCK_PCT", "0.25")))
     min_position_inr:     float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_MIN_POSITION_INR", "5000")))
-    min_buy_score:        float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_MIN_BUY_SCORE", "0.40")))
+    min_buy_score:        float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_MIN_BUY_SCORE", "0.25")))
 
     cooldown_bars:       int   = field(default_factory=lambda: int(os.getenv("PORTFOLIO_COOLDOWN_BARS", "10")))
-    min_net_gain_pct:    float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_MIN_NET_GAIN_PCT", "0.008")))
+    min_net_gain_pct:    float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_MIN_NET_GAIN_PCT", "0.0015")))
     # Full round-trip statutory charges: brokerage×2 + STT + exchange + GST + stamp
     # For ₹1L trade intraday: ~₹80–120 total = ~0.08–0.12%. Use 0.15% as conservative gate.
     brokerage_roundtrip: float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_BROKERAGE_ROUNDTRIP", "0.0015")))

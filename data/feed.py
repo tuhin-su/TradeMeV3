@@ -149,6 +149,17 @@ def _build_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["macd_pct"]           = (macd_val / c.replace(0,1e-9)).fillna(0)
     df["macd_signal_pct"]    = (macd_sig  / c.replace(0,1e-9)).fillna(0)
 
+    # ── MTF Stubs (rsi_15m, rsi_1h, macd_pct_15m, macd_pct_1h) ───────────────
+    # We approximate these higher timeframes using rolling windows of 3x (15m) and 12x (1h)
+    df["rsi_15m"] = _rsi(c, 14 * 3).fillna(50)
+    df["rsi_1h"]  = _rsi(c, 14 * 12).fillna(50)
+    
+    m15_val, m15_sig = _macd(c, fast=12*3, slow=26*3, signal=9*3)
+    df["macd_pct_15m"]        = (m15_val / c.replace(0, 1e-9)).fillna(0)
+    
+    m1h_val, m1h_sig = _macd(c, fast=12*12, slow=26*12, signal=9*12)
+    df["macd_pct_1h"]         = (m1h_val / c.replace(0, 1e-9)).fillna(0)
+
     # ── ATR ───────────────────────────────────────────────────────────────────
     df["atr_14"] = _atr(h, l, c, 14).fillna(0)
 
@@ -184,6 +195,12 @@ def _build_indicators(df: pd.DataFrame) -> pd.DataFrame:
     # ── Trend flags ───────────────────────────────────────────────────────────
     sma20         = c.rolling(20, min_periods=1).mean()
     df["trend"]   = (c > sma20).astype(int)
+    
+    # MTF Trend stubs
+    sma_15m       = c.rolling(20 * 3,  min_periods=1).mean()
+    sma_1h        = c.rolling(20 * 12, min_periods=1).mean()
+    df["trend_15m"] = (c > sma_15m).astype(int)
+    df["trend_1h"]  = (c > sma_1h).astype(int)
 
     # ── Time features ─────────────────────────────────────────────────────────
     if "datetime" in df.columns:
@@ -596,8 +613,20 @@ class NSELiveFeed:
             is_daily = (time_counts == 1)
         
         # ── Intelligence: Automatic Intraday Fallback ─────────────────────────
-        if is_daily and not self.replay_today:
-             logger.warning("Detected Daily bars in CSV. Fallback to Intraday download for 'Live Feel'...")
+        # ONLY fallback to download if:
+        # a) CSV has daily bars AND 
+        # b) Target day is recent (< 60 days) OR we want to force 'today'
+        is_recent = False
+        if self.replay_day:
+            try:
+                days_diff = (datetime.now(timezone.utc).date() - pd.to_datetime(self.replay_day).date()).days
+                is_recent = days_diff < 60
+            except: pass
+        else:
+            is_recent = True # Recent if not specified (defaults to today)
+
+        if is_daily and not self.replay_today and is_recent:
+             logger.warning(f"Detected Daily bars for a recent date ({self.replay_day or 'today'}). Fallback to Intraday download for 'Live Feel'...")
              self.replay_today = True
              yield from self._replay_stream()
              return 
@@ -691,6 +720,18 @@ class NSELiveFeed:
         logger.info(f"Direct download mode — fetching today's ({self.granularity}) bars for: {self.symbols}")
         import yfinance as yf
         import numpy as np
+
+        # Safety Check: yfinance only provides intraday bars for the last 60 days.
+        # If the requested replay_day is older, we must bail to avoid forward-testing on today's data.
+        if self.replay_day:
+            try:
+                target_dt = pd.to_datetime(self.replay_day).date()
+                today_dt  = datetime.now(timezone.utc).date()
+                if (today_dt - target_dt).days > 60:
+                    logger.error(f"Cannot download historical intraday bars for {self.replay_day}. (Max 60 days). Use --replay-csv with intraday data.")
+                    return pd.DataFrame()
+            except Exception as exc:
+                logger.debug(f"Date check failed: {exc}")
 
         all_tickers = [self._get_yf_ticker(s) for s in self.symbols] + [NIFTY_TICKER]
         
