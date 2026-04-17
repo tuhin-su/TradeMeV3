@@ -108,18 +108,31 @@ python main.py executor --help
 
 ---
 
+## High-Fidelity Professional Realism
+
+The system is configured for **High-Fidelity Paper Trading**, ensuring that paper results are a statistically honest representation of live performance on the **NSE** via **Angel One**.
+
+- **Realistic Latency**: Simulated round-trip delay of **200ms – 1000ms** for every order.
+- **Slippage Model**: Integrated 0.07% (`0.0007`) one-way slippage to account for bid-ask spreads.
+- **Zero Look-Ahead Bias**: Orders are placed based on Bar #X data but are only **FILLED** once the next price bar (#X+1) arrives.
+- **Full Statutory Charges**: Automatic deduction of STT, GST, SEBI charges, and Stamp Duty at current Indian rates.
+- **Professional Capital Base**: Defaulted to **₹100,000** to ensure realistic position sizing for high-priced stocks (TCS, RELIANCE, etc.).
+
+---
+
 ## Configuration
 
 All configuration lives in `.env`.  Key parameters:
 
 | Variable | Default | Description |
 |---|---|---|
-| `CONFIDENCE_GATE` | `0.65` | Min BUY probability to enter |
-| `PRED_RETURN_GATE` | `0.015` | Min predicted 5-bar return (1.5%) |
+| `INITIAL_BALANCE` | `100000` | Recommended floor for professional testing |
+| `CONFIDENCE_GATE` | `0.40` | Min BUY probability to enter |
+| `PRED_RETURN_GATE` | `0.002` | Min predicted 5-bar return (0.2%) |
 | `STOP_LOSS` | `-0.03` | Hard stop (-3%) |
 | `TAKE_PROFIT` | `0.08` | Take profit (+8%) |
-| `KELLY_FRACTION` | `0.25` | Quarter-Kelly position sizing |
-| `HOLD_BARS` | `5` | Max bars before force-close |
+| `KELLY_FRACTION` | `1.0` | Full Kelly (default) |
+| `SIM_LATENCY_MIN_MS` | `200` | Min retail bridge round-trip delay |
 | `LIVE_TRADE` | `false` | Set `true` only with real credentials |
 
 > **Important:** `CONFIDENCE_GATE` and `PRED_RETURN_GATE` must match the values  
@@ -229,7 +242,17 @@ trademe/
    were missing.  
    **Fix:** `requirements.txt` with correct pinned deps.
 
-7. **Docker had no app service** — original `docker-compose.yml` only defined  
-   Postgres and RabbitMQ with no ports, no health checks, no app container.  
-   **Fix:** full compose with multi-stage Dockerfile, health checks, named volumes,  
-   isolated network.
+7. **Docker had no app service** — original `docker-compose.yml` only defined Postgres and RabbitMQ with no app container.  
+   **Fix:** full compose with multi-stage Dockerfile, health checks, named volumes, and isolated network.
+
+8. **Engine Feature Mismatch** — Engine previously crashed if the trained model's feature count didn't match the hardcoded baseline.  
+   **Fix:** `AIEngine` now dynamically syncs its feature list directly from the loaded LightGBM model at startup.
+
+9. **Log Noise (Delisted Symbols)** — Symbols like `TATAMOTORS` flooded logs with "Data missing" warnings.  
+   **Fix:** Implemented session-level suppression; warnings appear only once per session.
+
+10. **Executor Feedback Loop** — Orders were being falsely reported as "Rejected" when they were actually PENDING fill at the next bar.  
+    **Fix:** Refactored execution reporting to differentiate between `FILLED`, `PENDING_QUEUE`, and `REJECTED (with reason)`.
+
+11. **Config Naming Mismatch** — Environment overrides for latency were being ignored due to key name mismatches.  
+    **Fix:** Standardized to `SIM_LATENCY_MIN_MS` and `SIM_LATENCY_MAX_MS`.
