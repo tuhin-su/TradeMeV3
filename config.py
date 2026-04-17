@@ -229,7 +229,7 @@ class PortfolioConfig:
     target_deploy_pct:    float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_TARGET_DEPLOY_PCT", "0.80")))
     max_single_stock_pct: float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_MAX_SINGLE_STOCK_PCT", "0.25")))
     min_position_inr:     float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_MIN_POSITION_INR", "5000")))
-    min_buy_score:        float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_MIN_BUY_SCORE", "0.45")))
+    min_buy_score:        float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_MIN_BUY_SCORE", "0.40")))
 
     cooldown_bars:       int   = field(default_factory=lambda: int(os.getenv("PORTFOLIO_COOLDOWN_BARS", "10")))
     min_net_gain_pct:    float = field(default_factory=lambda: float(os.getenv("PORTFOLIO_MIN_NET_GAIN_PCT", "0.008")))

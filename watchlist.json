@@ -84,13 +84,6 @@
         "tick_size": "0.05"
     },
     {
-        "token": "3456",
-        "symbol": "TATAMOTORS-EQ",
-        "name": "TATAMOTORS",
-        "exch_seg": "NSE",
-        "tick_size": "0.05"
-    },
-    {
         "token": "16675",
         "symbol": "BAJAJFINSV-EQ",
         "name": "BAJAJFINSV",

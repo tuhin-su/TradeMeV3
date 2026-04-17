@@ -350,10 +350,16 @@ class NSELiveFeed:
             logger.warning("yfinance not installed. Run: pip install yfinance")
             return
 
+        # 5m/15m/1h data in yfinance only supports up to 60 days history.
+        # If we ask for 6mo at 5m, Yahoo returns an error.
+        prefetch_period = "6mo"
+        if any(unit in self.granularity for unit in ["m", "h"]):
+            prefetch_period = "60d"
+
         nifty_hist = None
         try:
             nifty_hist = yf.download(
-                NIFTY_TICKER, period="6mo", interval=self.granularity,
+                NIFTY_TICKER, period=prefetch_period, interval=self.granularity,
                 progress=False, auto_adjust=True
             )
             if not nifty_hist.empty:
@@ -367,7 +373,7 @@ class NSELiveFeed:
             yf_ticker = self._get_yf_ticker(sym)
             try:
                 raw = yf.download(
-                    yf_ticker, period="6mo", interval=self.granularity,
+                    yf_ticker, period=prefetch_period, interval=self.granularity,
                     progress=False, auto_adjust=True
                 )
                 if raw.empty:
@@ -423,14 +429,14 @@ class NSELiveFeed:
         
         t0 = time.time()
         try:
-            # 2. Batch download (1 month lookback to stabilize indicators)
+            # 2. Batch download (5d for intraday indicators)
             data = yf.download(
-                all_tickers, period="5d" if "m" in self.granularity else "1mo", 
+                all_tickers, 
+                period="5d" if any(u in self.granularity for u in ["m", "h"]) else "1mo", 
                 interval=self.granularity,
                 group_by="ticker", progress=False, auto_adjust=True
             )
             fetch_time = time.time() - t0
-            logger.info(f"Batch fetch completed in {fetch_time:.2f}s")
         except Exception as exc:
             logger.error(f"Batch download failed: {exc}")
             return result
@@ -438,6 +444,10 @@ class NSELiveFeed:
         # 3. Extract Nifty return
         nifty_ret = 0.0
         try:
+            # Initialize suppression set if missing
+            if not hasattr(self, "_failed_tickers"):
+                self._failed_tickers = set()
+
             nifty_df = data[NIFTY_TICKER]
             if not nifty_df.empty:
                 nifty_df.columns = [str(c).lower() for c in nifty_df.columns]
@@ -445,9 +455,13 @@ class NSELiveFeed:
                 if "close" in nifty_df.columns:
                     nifty_ret = float(nifty_df["close"].pct_change().iloc[-1] or 0)
                 else:
-                    logger.warning(f"Nifty ticker present but 'close' column missing: {nifty_df.columns}")
+                    if NIFTY_TICKER not in self._failed_tickers:
+                        logger.warning(f"Nifty ticker present but 'close' column missing.")
+                        self._failed_tickers.add(NIFTY_TICKER)
             else:
-                logger.warning("Nifty data batch was empty.")
+                if NIFTY_TICKER not in self._failed_tickers:
+                    logger.warning("Nifty data batch was empty.")
+                    self._failed_tickers.add(NIFTY_TICKER)
         except Exception as exc:
             logger.debug(f"Nifty extract failed: {exc}")
             pass
@@ -465,7 +479,9 @@ class NSELiveFeed:
                 
                 # Filter broken prices (Close=0 or NaN)
                 if sym_raw['Close'].dropna().empty or sym_raw['Close'].iloc[-1] <= 0:
-                    logger.warning(f"[{sym}] Skipping bar: Data missing or Close=0")
+                    if sym not in self._failed_tickers:
+                        logger.warning(f"[{sym}] Skipping bar: Data missing or Close=0 (Check clock sync?)")
+                        self._failed_tickers.add(sym)
                     continue
                 
                 # Cleanup and Flatten Columns

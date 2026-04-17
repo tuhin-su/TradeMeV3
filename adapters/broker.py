@@ -239,6 +239,7 @@ class FakeBroker(Broker):
         self.trade_log:        List[OrderRecord]       = []
         self.order_history:    List[OrderRecord]       = []
         self.statements:       List[AccountStatement]  = []
+        self._last_prices:     Dict[str, float]        = {}
 
         self._day_start_equity: float = self._initial_balance
         self._today:            str   = Broker._now()[:10]
@@ -309,12 +310,10 @@ class FakeBroker(Broker):
             
             order.qty = float(qty)
             
-            # Simulated Latency
+            # Queue for NEXT bar fill (Simulated Latency)
             self._simulate_latency()
 
-            # Queue for NEXT bar fill
             logger.info(f"[{symbol}] BUY order PLACED (Pending fill at next bar)")
-
             self._pending_orders.append(order)
             self._save()
             return order
@@ -363,67 +362,9 @@ class FakeBroker(Broker):
             if not price:
                 continue
 
-            if order.side == "BUY":
-                # Final check for cash/risk using the actual fill price
-                fill_price = self._round_to_tick(price * (1 + cfg.model.slippage))
-                charges = calculate_indian_charges(qty=order.qty, price=fill_price, is_buy=True, is_intraday=True)
-                total_cost = (order.qty * fill_price) + charges.total
-                
-                # Check for cash (allowing small margin of error for slippage)
-                if total_cost > (self._cash + 10): # +10 allowance
-                    order.status = "REJECTED"
-                    order.reject_reason = "Insufficient cash at fill time"
-                    to_remove.append(order)
-                    continue
-
-                # Actually fill
-                self._cash -= total_cost
-                pos = Position(
-                    symbol       = symbol,
-                    qty          = order.qty,
-                    entry_price  = fill_price,
-                    entry_time   = Broker._now(),
-                    stop_loss    = self._round_to_tick(order.stop_loss) if hasattr(order, 'stop_loss') else 0, # SL/TP should be carried in order
-                    take_profit  = self._round_to_tick(order.take_profit) if hasattr(order, 'take_profit') else 0,
-                    entry_value  = order.qty * fill_price,
-                    charges_in   = charges.total,
-                    current_price= fill_price,
-                )
-                # Note: We need to carry SL/TP from place_buy to fill time.
-                # Since Position needs them, I'll store them in OrderRecord temporarily.
-                
-                self._open_positions[symbol] = pos
-                order.status           = "FILLED"
-                order.fill_price       = fill_price
-                order.fill_time        = Broker._now()
-                order.charges_total    = charges.total
-                logger.info(f"PENDING BUY FILLED: {symbol} @ ₹{fill_price:.2f}")
-
-            elif order.side == "COVER":
-                pos = self._open_positions.pop(symbol, None)
-                if not pos:
-                    order.status = "REJECTED"
-                    order.reject_reason = "Position vanished before fill"
-                    to_remove.append(order)
-                    continue
-
-                fill_price = self._round_to_tick(price * (1 - cfg.model.slippage))
-                charges    = calculate_indian_charges(qty=pos.qty, price=fill_price, is_buy=False, is_intraday=True)
-                net_pnl    = (pos.qty * (fill_price - pos.entry_price)) - charges.total - pos.charges_in
-                
-                self._cash         += (pos.qty * fill_price) - charges.total
-                self.realised_pnl  += net_pnl
-                
-                order.status           = "FILLED"
-                order.qty              = pos.qty
-                order.fill_price       = fill_price
-                order.fill_time        = Broker._now()
-                order.charges_total    = charges.total
-                order.pnl              = net_pnl
-                self.trade_log.append(order)
-                logger.info(f"PENDING COVER FILLED: {symbol} @ ₹{fill_price:.2f} (PNL: ₹{net_pnl:+.2f})")
-
-            to_remove.append(order)
+            success = self._process_fill(order, price)
+            if success:
+                to_remove.append(order)
 
         for o in to_remove:
             if o in self._pending_orders:
@@ -433,6 +374,69 @@ class FakeBroker(Broker):
             self._check_daily_loss()
             self._snapshot("Fills")
             self._save()
+
+    def _process_fill(self, order: OrderRecord, price: float) -> bool:
+        """Helper to process a BUY or COVER fill. Returns True if order finalized."""
+        symbol = order.symbol
+        if order.side == "BUY":
+            # Final check for cash/risk using the actual fill price
+            fill_price = self._round_to_tick(price * (1 + cfg.model.slippage))
+            charges = calculate_indian_charges(qty=order.qty, price=fill_price, is_buy=True, is_intraday=True)
+            total_cost = (order.qty * fill_price) + charges.total
+            
+            # Check for cash (allowing small margin of error for slippage)
+            if total_cost > (self._cash + 10): # +10 allowance
+                order.status = "REJECTED"
+                order.reject_reason = "Insufficient cash at fill time"
+                return True
+
+            # Actually fill
+            self._cash -= total_cost
+            pos = Position(
+                symbol       = symbol,
+                qty          = order.qty,
+                entry_price  = fill_price,
+                entry_time   = Broker._now(),
+                stop_loss    = self._round_to_tick(order.stop_loss),
+                take_profit  = self._round_to_tick(order.take_profit),
+                entry_value  = order.qty * fill_price,
+                charges_in   = charges.total,
+                current_price= fill_price,
+            )
+            
+            self._open_positions[symbol] = pos
+            order.status           = "FILLED"
+            order.fill_price       = fill_price
+            order.fill_time        = Broker._now()
+            order.charges_total    = charges.total
+            logger.info(f"DONE: {symbol} BUY FILLED @ ₹{fill_price:.2f}")
+            return True
+
+        elif order.side == "COVER":
+            pos = self._open_positions.pop(symbol, None)
+            if not pos:
+                order.status = "REJECTED"
+                order.reject_reason = "Position vanished before fill"
+                return True
+
+            fill_price = self._round_to_tick(price * (1 - cfg.model.slippage))
+            charges    = calculate_indian_charges(qty=pos.qty, price=fill_price, is_buy=False, is_intraday=True)
+            net_pnl    = (pos.qty * (fill_price - pos.entry_price)) - charges.total - pos.charges_in
+            
+            self._cash         += (pos.qty * fill_price) - charges.total
+            self.realised_pnl  += net_pnl
+            
+            order.status           = "FILLED"
+            order.qty              = pos.qty
+            order.fill_price       = fill_price
+            order.fill_time        = Broker._now()
+            order.charges_total    = charges.total
+            order.pnl              = net_pnl
+            self.trade_log.append(order)
+            logger.info(f"DONE: {symbol} COVER FILLED @ ₹{fill_price:.2f} (PNL: ₹{net_pnl:+.2f})")
+            return True
+        
+        return False
 
     def check_sl_tp(self, symbol: str, current_price: float) -> Optional[str]:
         if symbol not in self._open_positions:
@@ -450,8 +454,9 @@ class FakeBroker(Broker):
             # 1. Fill pending orders from previous bar using latest prices
             self._fill_pending(prices)
 
-            # 2. Update existing positions
+            # 2. Update existing positions & cache prices
             for sym, price in prices.items():
+                self._last_prices[sym] = price
                 if sym in self._open_positions:
                     self._open_positions[sym].mark(price)
             self._save()

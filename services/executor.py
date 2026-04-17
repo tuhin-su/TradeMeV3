@@ -314,8 +314,10 @@ class Executor:
                 self._buys_executed += 1
                 self._publish_trade(order, sym, "BUY_FILLED")
                 self._telegram_alert(f"🟢 BUY {sym} @ ₹{price:.2f} score={buy.score:.3f}")
+            elif order.status == "PENDING":
+                _log.info(f"[{sym}] BUY order PENDING (Queued for fill at next bar)")
             else:
-                _log.warning(f"[{sym}] BUY rejected: {order.reject_reason}")
+                _log.warning(f"[{sym}] BUY rejected: {order.reject_reason or 'Risk limit'}")
 
     # ── Dashboard ─────────────────────────────────────────────────────────────
 

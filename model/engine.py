@@ -207,7 +207,17 @@ class Engine:
                 raise FileNotFoundError(f"{label} model not found: '{path}'")
         self.clf_model = lgb.Booster(model_file=self.clf_path)
         self.reg_model = lgb.Booster(model_file=self.reg_path)
-        self._build_feature_list()
+        
+        # ── CRITICAL: Synchronize features from the model ──
+        # This prevents "Feature count mismatch" (e.g. 71 vs 70) if stocks were missing during training.
+        model_feats = self.clf_model.feature_name()
+        if model_feats:
+            self._feature_names = model_feats
+            # Ensure known_symbols only contains stocks the model was actually trained on
+            self.known_symbols = [f.replace("sym_", "") for f in model_feats if f.startswith("sym_")]
+            _log.info(f"Features synced from model: {len(self._feature_names)} features | {len(self.known_symbols)} symbols")
+        else:
+            self._build_feature_list()
 
     def _load_package(self):
         _log.info(f"Loading binary package: {self.package_path}")
