@@ -91,9 +91,23 @@ class DataCollector:
             if "date" in df.columns and "datetime" not in df.columns:
                 df.rename(columns={"date": "datetime"}, inplace=True)
         else:
+            # ── [NEW] Phase 1.5: Database Caching ─────────────────────────────────────
+            # Save internet traffic by checking if DB already has this range
+            db_symbol = symbol.replace(".NS", "")
+            if start and end:
+                db_min, db_max = self.db.get_candle_coverage(db_symbol, timeframe=interval)
+                # If DB coverage exists and matches or exceeds requested range, use it!
+                if db_min and db_max and db_min <= start.astimezone(db_min.tzinfo) and db_max >= end.astimezone(db_max.tzinfo):
+                    self.logger.info(f"💾 Using DATABASE cache for {db_symbol} ({interval})")
+                    df = self.db.get_candles_df(db_symbol, interval, start, end)
+                    if df is not None and not df.empty:
+                        df.to_csv(cache_file, index=False)
+                        return df
+
+            # ── Phase 2: Internet Download (Yahoo Finance) ──────────────────────────
             for attempt in range(5):
                 try:
-                    self.logger.info(f"Fetching {symbol} ({interval}) {cache_tag}...")
+                    self.logger.info(f"🌐 Fetching {symbol} ({interval}) {cache_tag}...")
                     ds = symbol
                     if not symbol.startswith("^") and not symbol.endswith(self.NSE_SUFFIX):
                         ds += self.NSE_SUFFIX
@@ -126,32 +140,42 @@ class DataCollector:
 
         return df
 
-    def _get_best_interval(self, start_dt: datetime) -> str:
-        """Determines the densest possible interval yfinance allows for a given start date."""
+    def _get_best_interval(self, start_dt: datetime = None, target: str = "5M") -> str:
+        """Determines the densest possible interval yfinance allows, capped by user target."""
         if start_dt is None: return "5m"
         
         days_ago = (datetime.now() - start_dt).days
-        if days_ago <= 58:  # Buffering 60d limit
-            return "5m"
-        if days_ago <= 720: # Buffering 730d limit
-            return "1h"
-        return "1d"
+        
+        # 1. Calculate provider limit
+        if days_ago <= 59:   limit = "5M"
+        elif days_ago <= 725: limit = "1H"
+        else:                limit = "1D"
+        
+        # 2. Cap by user target
+        order = ["1D", "1H", "5M"]
+        target_idx = order.index(target.upper())
+        limit_idx  = order.index(limit)
+        
+        return order[min(target_idx, limit_idx)].lower()
 
     def process_symbol(self, symbol, period=None, start=None, end=None):
         # 🚀 Institutional Upgrade: Adaptive Density
+        target_res = config.app.backfill_resolution
+        
         if start:
-            interval = self._get_best_interval(start)
+            interval = self._get_best_interval(start, target=target_res)
         elif period:
-            # Resolve best interval based on period string (e.g. "60d", "2y")
             days = 0
             if "d" in period: days = int(period.replace("d", ""))
             elif "y" in period: days = int(period.replace("y", "")) * 365
             
-            if days > 0 and days <= 58: interval = "5m"
-            elif days > 0 and days <= 720: interval = "1h"
-            else: interval = "1d"
+            # Start from 'days' ago
+            start_dt = datetime.now() - timedelta(days=days)
+            interval = self._get_best_interval(start_dt, target=target_res)
         else:
-            interval = "5m"
+            interval = target_res.lower()
+        
+        df_main = self.fetch_history(symbol, period=period, interval=interval, start=start, end=end)
         
         df_main = self.fetch_history(symbol, period=period, interval=interval, start=start, end=end)
 
@@ -223,59 +247,55 @@ class DataCollector:
             return []
 
     def run_backfill(self):
-        """Orchestrates historical data download based on config strategy."""
+        """Orchestrates historical data download with Adaptive Density."""
         symbols = self.load_symbols()
         end_dt = datetime.now()
         start_year = end_dt.year - config.app.backfill_years
-        strategy = config.app.backfill_resolution
+        strategy = config.app.backfill_resolution # e.g. "5M"
+        
+        self.logger.info(f"📍 Starting Adaptive Backfill [Target: {strategy}, History: {config.app.backfill_years}Y]")
 
-        self.logger.info(f"📍 Starting Backfill [Strategy: {strategy}, Symbols: {len(symbols)}]")
+        # ── Phase 1: Deep History (Daily Sweep) ──────────────────────────────
+        # We always run this to ensure 20 years of coverage, regardless of target resolution.
+        self.logger.info(f"⏳ Phase 1: {config.app.backfill_years}Y History Sweep (1D)...")
+        for year in range(start_year, end_dt.year + 1):
+            s_dt = datetime(year, 1, 1)
+            e_dt = datetime(year, 12, 31) if year < end_dt.year else end_dt
+            
+            # Skip Phase 1 for this year if target is high-res (Phase 2 handles it)
+            if year == end_dt.year and strategy != "1D":
+                continue
 
-        # ── Phase 1: Historical Sweep (Year-by-Year) ──────────────────────────
-        if strategy in ["HYBRID", "1D"]:
-            self.logger.info(f"⏳ Phase 1: {config.app.backfill_years}Y Historical Sweep (1D)...")
-            for year in range(start_year, end_dt.year + 1):
-                self.logger.info(f"📅 1D Chunk: {year}")
-                s_dt = datetime(year, 1, 1)
-                e_dt = datetime(year, 12, 31) if year < end_dt.year else end_dt
-                
-                # Fetch NIFTY first for context
-                self.nifty_df = self.fetch_history("^NSEI", interval="1d", start=s_dt, end=e_dt)
-                
-                for sym in symbols:
-                    # Interval is 1d for deep history in Hybrid mode
-                    self.process_symbol(sym, start=s_dt, end=e_dt)
-                    time.sleep(0.1)
-            self.logger.success("✅ Phase 1 (1D Sweep) Completed.")
-
-        # ── Phase 2: High-Fidelity Overrides (1H and 5M) ──────────────────────
-        # 2a. 1H Overrides
-        if strategy in ["HYBRID", "1H"]:
+            self.logger.info(f"📅 1D Chunk: {year}")
+            self.nifty_df = self.fetch_history("^NSEI", interval="1d", start=s_dt, end=e_dt)
+            for sym in symbols:
+                self.process_symbol(sym, start=s_dt, end=e_dt) 
+                time.sleep(0.05)
+        
+        # ── Phase 2: Overrides (Recursive Higher Density) ────────────────────
+        # 2a. 1H Overrides (Last 2 years)
+        if strategy in ["HYBRID", "1H", "5M"]:
             try:
-                self.logger.info("🚀 Phase 2a: High-Fidelity Overrides (1H)")
-                h1_start = end_dt - timedelta(days=720)
-                self.logger.info(f"🕒 Fetching 1H Bars since {h1_start.date()}...")
+                self.logger.info("🚀 Phase 2a: Density Upgrade (1H since 2Y ago)")
                 self.nifty_df = self.fetch_history("^NSEI", interval="1h", period="730d")
                 for sym in symbols:
-                    self.process_symbol(sym, period="730d") 
-                    time.sleep(0.3)
+                    self.process_symbol(sym, period="730d")
+                    time.sleep(0.2)
             except Exception as e:
-                self.logger.error(f"❌ Phase 2a Failed: {e}")
+                self.logger.error(f"❌ Phase 2a (1H Upgrade) failed: {e}")
 
-        # 2b. 5M Overrides
+        # 2b. 5M Overrides (Last 60 days)
         if strategy in ["HYBRID", "5M"]:
             try:
-                self.logger.info("🚀 Phase 2b: High-Fidelity Overrides (5M)")
-                m5_start = end_dt - timedelta(days=58)
-                self.logger.info(f"⚡ Fetching 5M Bars since {m5_start.date()}...")
+                self.logger.info("🚀 Phase 2b: Density Upgrade (5M since 60D ago)")
                 self.nifty_df = self.fetch_history("^NSEI", interval="5m", period="60d")
                 for sym in symbols:
                     self.process_symbol(sym, period="60d")
-                    time.sleep(0.3)
+                    time.sleep(0.2)
             except Exception as e:
-                self.logger.error(f"❌ Phase 2b Failed: {e}")
+                self.logger.error(f"❌ Phase 2b (5M Upgrade) failed: {e}")
 
-        self.logger.success(f"🎯 Backfill [{strategy}] completed.")
+        self.logger.success(f"🎯 Adaptive Backfill completed.")
 
 if __name__ == "__main__":
     collector = DataCollector()

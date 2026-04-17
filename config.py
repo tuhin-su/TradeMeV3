@@ -30,9 +30,17 @@ def _bool(val: str | bool | None, default: bool = False) -> bool:
     return str(val).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _env(key: str, default: str = "") -> str:
+    """Read env var and strip single/double quotes."""
+    val = os.getenv(key, default)
+    if val:
+        return val.strip().strip("'").strip('"')
+    return val
+
+
 def _require(key: str) -> str:
     """Read a required env var. Exits with a clear message if missing."""
-    val = os.getenv(key)
+    val = _env(key)
     if not val:
         print(f"[CONFIG] FATAL: required env var '{key}' is not set.", file=sys.stderr)
         sys.exit(1)
@@ -108,12 +116,12 @@ class RabbitMQConfig:
 
 @dataclass(frozen=True)
 class AppConfig:
-    stock_file:       str  = field(default_factory=lambda: os.getenv("STOCK_FILE", "watchlist.json"))
+    stock_file:       str  = field(default_factory=lambda: _env("STOCK_FILE", "watchlist.json"))
     log_save:         bool = field(default_factory=lambda: _bool(os.getenv("LOG_SAVE"), True))
     log_level:        int  = field(default_factory=lambda: int(os.getenv("LOG_LEVEL", "3")))
-    data_export_path: str  = field(default_factory=lambda: os.getenv("DATA_EXPORT_PATH", "./exports/data_sheet.csv"))
-    backfill_years:   int  = field(default_factory=lambda: int(os.getenv("BACKFILL_YEARS", "3")))
-    backfill_resolution: str = field(default_factory=lambda: os.getenv("BACKFILL_RESOLUTION", "HYBRID").upper())
+    data_export_path: str  = field(default_factory=lambda: _env("DATA_EXPORT_PATH", "./exports/data_sheet.csv"))
+    backfill_years:   int  = field(default_factory=lambda: int(_env("BACKFILL_YEARS", "20")))
+    backfill_resolution: str = field(default_factory=lambda: _env("BACKFILL_RESOLUTION", "HYBRID").upper())
     backfill_allow_approx: bool = field(default_factory=lambda: _bool(os.getenv("BACKFILL_ALLOW_APPROX"), True))
     health_port:      int  = field(default_factory=lambda: int(os.getenv("HEALTH_PORT", "8080")))
     bar_granularity:  str  = field(default_factory=lambda: os.getenv("BAR_GRANULARITY", "5m"))

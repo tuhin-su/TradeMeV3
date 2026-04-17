@@ -11,6 +11,7 @@ PostgreSQL adapter with:
 from __future__ import annotations
 
 import json
+from datetime import datetime
 import threading
 from contextlib import contextmanager
 from typing import Iterator, List
@@ -312,6 +313,29 @@ class Database:
             )
             row = cur.fetchone()
             return row[0] if row else None
+
+    def get_candle_coverage(self, symbol: str, timeframe: str = "5m"):
+        """Returns (min_dt, max_dt) stored for a symbol/timeframe."""
+        with self.cursor() as cur:
+            cur.execute(
+                "SELECT MIN(datetime), MAX(datetime) FROM candles WHERE symbol=%s AND timeframe=%s;",
+                (symbol, timeframe),
+            )
+            row = cur.fetchone()
+            return (row[0], row[1]) if row and row[0] else (None, None)
+
+    def get_candles_df(self, symbol: str, timeframe: str, start: datetime, end: datetime) -> pd.DataFrame:
+        """Fetches candles from DB as a DataFrame."""
+        with self.cursor(dict_cursor=True) as cur:
+            cur.execute(
+                """SELECT datetime, open, high, low, close, volume 
+                   FROM candles 
+                   WHERE symbol=%s AND timeframe=%s AND datetime BETWEEN %s AND %s
+                   ORDER BY datetime ASC;""",
+                (symbol, timeframe, start, end),
+            )
+            rows = cur.fetchall()
+            return pd.DataFrame(rows) if rows else pd.DataFrame()
 
     def health_check(self) -> bool:
         try:
