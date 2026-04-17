@@ -80,10 +80,9 @@ def _send_session_report():
         # 3. Archive Models
         model_archive = f"reports/models_{datetime.now().strftime('%Y%m%d_%H%M%S')}.tar.xz"
         with tarfile.open(model_archive, "w:xz") as tar:
-            if os.path.exists(cfg.app.clf_model_path):
-                tar.add(cfg.app.clf_model_path, arcname=os.path.basename(cfg.app.clf_model_path))
-            if os.path.exists(cfg.app.reg_model_path):
-                tar.add(cfg.app.reg_model_path, arcname=os.path.basename(cfg.app.reg_model_path))
+            for m_path in [cfg.app.clf_model_path, cfg.app.reg_model_path, "models/lgbm_guardian.txt"]:
+                if os.path.exists(m_path):
+                    tar.add(m_path, arcname=os.path.basename(m_path))
         
         tg.send_document(model_archive, caption="🤖 Trained Models Archive (tar.xz)")
 

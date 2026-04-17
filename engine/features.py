@@ -1,6 +1,7 @@
 import pandas as pd
 import numpy as np
 from utils.logger import Logger
+from config import cfg as config
 
 
 class FeatureGenerator:
@@ -170,6 +171,36 @@ class FeatureGenerator:
         
         # ---------------- TREND ----------------
         df["trend"] = (df["ma_10"] > df["ma_50"]).astype(int)
+
+        # 🚀 MTF Signal Approximations (If higher resolution data missing)
+        # We only compute these if BACKFILL_ALLOW_APPROX is true
+        if config.app.backfill_allow_approx:
+            # We check for missing columns OR columns that are purely zero/NaN (from failed joins)
+            def is_empty(c): return c not in df.columns or df[c].isna().all() or (df[c] == 0).all()
+
+            if is_empty("rsi_15m"):
+                # 15m is roughly 3x the 5m window
+                df["rsi_15m"] = 100 - (100 / (1 + (delta.where(delta > 0, 0).rolling(14*3).mean() / delta.where(delta < 0, 0).abs().rolling(14*3).mean())))
+            
+            if is_empty("rsi_1h"):
+                # 1h is 12x the 5m window (or use 1h data if interval is 1h)
+                df["rsi_1h"] = 100 - (100 / (1 + (delta.where(delta > 0, 0).rolling(14*12).mean() / delta.where(delta < 0, 0).abs().rolling(14*12).mean())))
+
+            if is_empty("macd_pct_15m"):
+                e12 = df["close"].ewm(span=12*3).mean()
+                e26 = df["close"].ewm(span=26*3).mean()
+                df["macd_pct_15m"] = (e12 - e26) / df["close"]
+                
+            if is_empty("macd_pct_1h"):
+                e12 = df["close"].ewm(span=12*12).mean()
+                e26 = df["close"].ewm(span=26*12).mean()
+                df["macd_pct_1h"] = (e12 - e26) / df["close"]
+
+            if is_empty("trend_15m"):
+                 df["trend_15m"] = (df["close"].rolling(10*3).mean() > df["close"].rolling(50*3).mean()).astype(int)
+            
+            if is_empty("trend_1h"):
+                 df["trend_1h"] = (df["close"].rolling(10*12).mean() > df["close"].rolling(50*12).mean()).astype(int)
 
         # 🔍 FILL NA INSTEAD OF DROPPING
         df = df.replace([np.inf, -np.inf], np.nan).fillna(0)

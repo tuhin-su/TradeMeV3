@@ -61,6 +61,7 @@ class Signal:
     kelly_fraction: float
     suggested_sl:   float
     suggested_tp:   float
+    guardian_conf:  float         # 🛡️ New: Probability of hit PT before SL
     reason:         str
 
     def to_dict(self) -> dict:
@@ -74,6 +75,7 @@ class Signal:
             f"conf={self.confidence*100:.1f}%  "
             f"ret={self.pred_return*100:.2f}%  "
             f"kelly={self.kelly_fraction*100:.1f}%  "
+            f"guard={self.guardian_conf*100:.0f}%  "
             f"| {self.reason}"
         )
 
@@ -144,10 +146,11 @@ class Engine:
         self.window = max(window, 25)
 
         # Models
-        self.clf_model:     Optional[lgb.Booster] = None
-        self.reg_model:     Optional[lgb.Booster] = None
-        self._feature_names: List[str]            = []
-        self.ready:         bool                  = False
+        self.clf_model:      Optional[lgb.Booster] = None
+        self.reg_model:      Optional[lgb.Booster] = None
+        self.guardian_model: Optional[lgb.Booster] = None
+        self._feature_names: List[str]             = []
+        self.ready:          bool                  = False
 
         # Per-symbol rolling DataFrame buffers
         self._df_buffers: Dict[str, pd.DataFrame] = {}
@@ -207,6 +210,14 @@ class Engine:
                 raise FileNotFoundError(f"{label} model not found: '{path}'")
         self.clf_model = lgb.Booster(model_file=self.clf_path)
         self.reg_model = lgb.Booster(model_file=self.reg_path)
+        
+        # Load Guardian if exists
+        guard_path = "models/lgbm_guardian.txt"
+        if os.path.exists(guard_path):
+            self.guardian_model = lgb.Booster(model_file=guard_path)
+            _log.success("Guardian Meta-Model loaded successfully")
+        else:
+            _log.warning("Guardian model not found - running in UNGUARDED mode")
         
         # ── CRITICAL: Synchronize features from the model ──
         # This prevents "Feature count mismatch" (e.g. 71 vs 70) if stocks were missing during training.
@@ -310,17 +321,28 @@ class Engine:
     # ── Core pipeline ─────────────────────────────────────────────────────────
 
     def _run_pipeline(self, df: pd.DataFrame, current_equity: float = None) -> list:
-        df_feat   = self._engineer_features(df.copy())
-        df_latest = df_feat.tail(1)                  # always predict latest bar
-        df_enc    = self._encode_symbols(df_latest.copy())
-        X         = self._align_features(df_enc)
+        try:
+            df_feat   = self._engineer_features(df.copy())
+            df_latest = df_feat.tail(1)
+            df_enc    = self._encode_symbols(df_latest.copy())
+            X         = self._align_features(df_enc)
 
-        proba    = self.clf_model.predict(X)          # shape (1, 3)
-        pred_ret = self.reg_model.predict(X)          # shape (1,)
+            proba    = self.clf_model.predict(X)
+            pred_ret = self.reg_model.predict(X)
+            
+            if self.guardian_model:
+                prob_guard = self.guardian_model.predict(X) 
+            else:
+                prob_guard = [1.0] * len(X)
+        except Exception as e:
+            import traceback
+            _log.error(f"PIPELINE CRASH: {e}\n{traceback.format_exc()}")
+            raise e
 
         signals = []
         for i, (idx, row) in enumerate(df_latest.iterrows()):
-            sig = self._build_signal(row, proba[i], float(pred_ret[i]), current_equity=current_equity)
+            sig = self._build_signal(row, proba[i], float(pred_ret[i]), 
+                                   prob_guard[i], current_equity=current_equity)
             signals.append(sig)
             _log.debug(
                 f"[{sig.symbol}] buy={sig.prob_buy*100:.1f}%  "
@@ -399,7 +421,9 @@ class Engine:
         t_1h = df.get("trend_1h",  pd.Series(0, index=df.index))
         df["mtf_align"] = ((t_d == t_15) & (t_d == t_1h)).astype(int)
 
-        df.fillna(0, inplace=True)
+        # Fill missing values only in numeric columns to avoid dtype mismatch with 'symbol'
+        cols_to_fill = df.select_dtypes(include=[np.number]).columns
+        df[cols_to_fill] = df[cols_to_fill].fillna(0)
         return df
 
     def _encode_symbols(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -417,7 +441,7 @@ class Engine:
     # ── Signal construction ───────────────────────────────────────────────────
 
     def _build_signal(self, row: pd.Series, proba: np.ndarray, pred_ret: float,
-                      current_equity: float = None) -> Signal:
+                      guardian_conf: float = 1.0, current_equity: float = None) -> Signal:
         p_sell, p_hold, p_buy = float(proba[0]), float(proba[1]), float(proba[2])
         pred_class  = int(np.argmax(proba))
         action      = self.CLASS_NAMES[pred_class]
@@ -433,27 +457,30 @@ class Engine:
         kelly    = self._kelly_size(confidence, current_equity)
         sl_price = round(close * (1.0 + self.stop_loss),  2)
         tp_price = round(close * (1.0 + self.take_profit), 2)
-        executable, reason = self._evaluate_gates(action, confidence, pred_ret, p_buy)
+        executable, reason = self._evaluate_gates(action, confidence, pred_ret, p_buy, guardian_conf)
 
         return Signal(
             symbol=symbol, datetime=dt_str, action=action, executable=executable,
             close=close, confidence=confidence, pred_return=pred_ret,
             prob_sell=p_sell, prob_hold=p_hold, prob_buy=p_buy,
             kelly_fraction=kelly, suggested_sl=sl_price, suggested_tp=tp_price,
+            guardian_conf=guardian_conf,
             reason=reason,
         )
 
-    def _evaluate_gates(self, action: str, confidence: float, pred_ret: float, prob_buy: float):
+    def _evaluate_gates(self, action: str, confidence: float, pred_ret: float, 
+                        prob_buy: float, guardian_conf: float):
         # Strictly follow the configured gates.
-        # NOTE: DART 3-class softmax usually peaks at ~0.55. If confidence_gate
-        # is > 0.60, BUY signals may be extremely rare.
+        if self.guardian_model and guardian_conf < 0.60:
+             return False, f"Guardian Veto ({guardian_conf*100:.1f}%) < 60%"
+        
         if prob_buy < self.confidence_gate:
             return False, f"p_buy({prob_buy*100:.1f}%) < gate({self.confidence_gate*100:.1f}%)"
         if pred_ret < self.pred_return_gate:
             return False, f"pred_ret({pred_ret*100:.2f}%) < gate({self.pred_return_gate*100:.2f}%)"
         if action == "SELL":
             return False, "Model predicts SELL"
-        return True, f"Gate cleared — BUY  conf={confidence*100:.1f}%"
+        return True, f"Gate cleared — BUY conf={confidence*100:.1f}% Guard={guardian_conf*100:.1f}%"
 
     def _kelly_size(self, confidence: float, current_equity: float = None) -> float:
         """
@@ -485,6 +512,7 @@ class Engine:
             confidence=0.0, pred_return=0.0,
             prob_sell=0.0, prob_hold=1.0, prob_buy=0.0,
             kelly_fraction=0.0, suggested_sl=0.0, suggested_tp=0.0,
+            guardian_conf=1.0,
             reason="INSUFFICIENT DATA — need ≥5 bars",
         )
 
@@ -498,6 +526,7 @@ class Engine:
             confidence=0.0, pred_return=0.0,
             prob_sell=0.0, prob_hold=1.0, prob_buy=0.0,
             kelly_fraction=0.0, suggested_sl=0.0, suggested_tp=0.0,
+            guardian_conf=1.0,
             reason="ENGINE NOT READY — models not loaded",
         )
 

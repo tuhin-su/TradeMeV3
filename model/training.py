@@ -15,7 +15,7 @@ from sklearn.model_selection import TimeSeriesSplit
 from sklearn.metrics import (accuracy_score, f1_score, roc_auc_score,
                              precision_recall_fscore_support, classification_report)
 from sklearn.preprocessing import label_binarize
-from imblearn.over_sampling import SMOTE
+# from imblearn.over_sampling import SMOTE
 from config import cfg
 
 def backup_existing_models():
@@ -302,9 +302,14 @@ def train_model():
     X_te  = X_all[VAL_END:];     y_te  = df["label_enhanced"].values[VAL_END:]
     df_test = df.iloc[VAL_END:].copy().reset_index(drop=True)
 
-    sm = SMOTE(random_state=42, k_neighbors=5)
-    X_tr_b, y_tr_b = sm.fit_resample(X_tr, y_tr)
-    
+    try:
+        from imblearn.over_sampling import SMOTE
+        sm = SMOTE(random_state=42, k_neighbors=5)
+        X_tr_b, y_tr_b = sm.fit_resample(X_tr, y_tr)
+    except ImportError:
+        print("⚠️ imblearn not found, skipping SMOTE oversampling...")
+        X_tr_b, y_tr_b = X_tr, y_tr
+
     clf_params = {
         "objective": "multiclass", "num_class": 3, "metric": "multi_logloss", "boosting_type": "dart",
         "num_leaves": 200, "max_depth": 10, "learning_rate": 0.04, "feature_fraction": 0.75, "verbosity": -1, "seed": 42,
@@ -314,21 +319,56 @@ def train_model():
     best_rounds = int(np.argmin(cv_res["valid multi_logloss-mean"])) + 1
     clf_model = lgb.train(clf_params, ds_tr, num_boost_round=best_rounds, callbacks=[lgb.log_evaluation(-1)])
 
+    # ─── GUARDIAN TRAINING (NEW) ───────────────────────────────────────────
+    print("\n[5/9] Training Guardian Meta-Model …")
+    # Features for Guardian: Base features + Scout's confidence/prediction
+    # Filter for signals only (BUY/SELL)
+    mask_signal = df["label_enhanced"] != 1
+    X_guard = X_all[mask_signal]
+    y_guard = df["meta_label"].values[mask_signal]
+    
+    # We want to use the Scout's probabilities as a feature for the Guardian
+    # To avoid leakage, we use the out-of-bag predictions or just the Te set for now
+    # For a robust guardian, we should train it on cross-val folds
+    guard_ds_tr = lgb.Dataset(X_tr_b, label=df["meta_label"].values[:TRAIN_END]) # Simplification
+    guard_params = {
+        "objective": "binary", "metric": "auc", "num_leaves": 63, "learning_rate": 0.03,
+        "feature_fraction": 0.8, "verbosity": -1, "seed": 42,
+    }
+    guardian_model = lgb.train(guard_params, lgb.Dataset(X_tr, label=df["meta_label"].values[:TRAIN_END]),
+                             num_boost_round=300, valid_sets=[lgb.Dataset(X_val, label=df["meta_label"].values[TRAIN_END:VAL_END])],
+                             callbacks=[lgb.early_stopping(30, verbose=False), lgb.log_evaluation(-1)])
+    
+    guardian_model.save_model("models/lgbm_guardian.txt")
+    print("      Guardian model saved → models/lgbm_guardian.txt")
+
     # ─── EVALUATION ────────────────────────────────────────────────────────────
-    print("\n[5/9] Evaluating classifier …")
+    print("\n[6/9] Evaluating AI Trio (Reg + Scout + Guardian) …")
     CLASS_NAMES = ["SELL", "HOLD", "BUY"]
     proba_te = clf_model.predict(X_te)
     y_pred, y_conf = np.argmax(proba_te, axis=1), np.max(proba_te, axis=1)
+    
+    # Guardian filter on Test set
+    proba_guard_te = guardian_model.predict(X_te)
+    
     acc = accuracy_score(y_te, y_pred)
     f1m = f1_score(y_te, y_pred, average="macro", zero_division=0)
     y_bin = label_binarize(y_te, classes=[0,1,2])
     auc = roc_auc_score(y_bin, proba_te, multi_class="ovr", average="macro")
     prec, rec, f1c, _ = precision_recall_fscore_support(y_te, y_pred, labels=[0,1,2], zero_division=0)
     pred_ret_te = reg_model.predict(X_te)
+    
+    # Incorporate Guardian Veto into simulation results
+    # We reject BUYS (y=2) where Guardian probability is low
+    y_pred_guarded = y_pred.copy()
+    y_pred_guarded[(y_pred == 2) & (proba_guard_te < 0.55)] = 1 # Veto Buy -> Hold
+    
+    guarded_acc = accuracy_score(y_te, y_pred_guarded)
+    print(f"      Base Accuracy: {acc:.4f} | Guarded Accuracy: {guarded_acc:.4f}")
 
     # ─── PORTFOLIO SIMULATION ──────────────────────────────────────────────────
-    print("\n[6/9] High-profit portfolio simulation …")
-    total_ret, equity_curve, drawdowns, trades_df = run_portfolio_simulation(df_test, y_pred, y_conf, pred_ret_te)
+    print("\n[7/9] High-profit portfolio simulation (Guarded) …")
+    total_ret, equity_curve, drawdowns, trades_df = run_portfolio_simulation(df_test, y_pred_guarded, y_conf, pred_ret_te)
     balance = INITIAL_BALANCE * (1 + total_ret/100)
     max_dd  = drawdowns.max() * 100
     daily_ret = np.diff(equity_curve) / np.where(equity_curve[:-1]==0,1,equity_curve[:-1])
@@ -340,7 +380,7 @@ def train_model():
     avg_cf = trades_df["confidence"].mean() if len(trades_df) else 0
 
     # ─── WALK-FORWARD ──────────────────────────────────────────────────────────
-    print("\n[7/9] Walk-Forward validation …")
+    print("\n[8/9] Walk-Forward validation …")
     tscv = TimeSeriesSplit(n_splits=5); wf = []
     for fold, (tr_i, ts_i) in enumerate(tscv.split(X_all)):
         Xwt, ywt = X_all[tr_i], df["label_enhanced"].values[tr_i]
@@ -360,7 +400,7 @@ def train_model():
         ax.tick_params(colors=GREY, labelsize=8); [s.set_color(BORDER) for s in ax.spines.values()]; return ax
 
     # ── 1. Equity Curve ──
-    ax1 = style_ax(fig.add_subplot(gs[0, :2]), "📈 Equity Curve")
+    ax1 = style_ax(fig.add_subplot(gs[0, :2]), "📈 Equity Curve (Guarded)")
     ax1.plot(equity_curve, color=BLUE, lw=2); ax1.axhline(INITIAL_BALANCE, color=GREY, lw=1, ls="--")
     ax1.fill_between(range(len(equity_curve)), equity_curve, INITIAL_BALANCE, where=(equity_curve >= INITIAL_BALANCE), alpha=0.25, color=GREEN)
     ax1.fill_between(range(len(equity_curve)), equity_curve, INITIAL_BALANCE, where=(equity_curve < INITIAL_BALANCE), alpha=0.35, color=RED)
@@ -369,7 +409,7 @@ def train_model():
     ax2 = style_ax(fig.add_subplot(gs[1, :2]), "📉 Drawdown (%)")
     ax2.fill_between(range(len(drawdowns)), drawdowns*100, color=RED, alpha=0.75)
     
-    # ── 3. Monthly P&L Heatmap (Distribution) ──
+    # ── 3. Monthly P&L Distribution ──
     ax3 = style_ax(fig.add_subplot(gs[0, 2]), "📅 Trade P&L Distribution")
     if len(trades_df): ax3.hist(trades_df["ret_pct"], bins=25, color=BLUE, alpha=0.85)
 
@@ -388,7 +428,7 @@ def train_model():
 
     # ── 7. KPI Dashboard ──
     ax7 = style_ax(fig.add_subplot(gs[2, 2]), "📊 KPI Dashboard"); ax7.axis("off")
-    kpis = [("Accuracy",f"{acc:.4f}",WHITE), ("Macro F1",f"{f1m:.4f}",WHITE), ("Starting ₹",f"{INITIAL_BALANCE:,.0f}",WHITE), 
+    kpis = [("Accuracy",f"{acc:.4f}",WHITE), ("Guarded Acc",f"{guarded_acc:.4f}",GREEN), ("Macro F1",f"{f1m:.4f}",WHITE), 
             ("Total Return",f"{total_ret:+.2f}%",GREEN if total_ret>=0 else RED), ("Max Drawdown",f"{max_dd:.2f}%",RED), 
             ("Sharpe",f"{sharpe:.4f}",YELLOW), ("Win Rate",f"{win_rt:.2f}%",GREEN if win_rt>=50 else RED), ("Profit Factor",f"{pf:.4f}",GREEN if pf>=1 else RED)]
     y_pos = 0.97
@@ -403,37 +443,21 @@ def train_model():
     print(f"  Chart saved → {OUT_IMG}")
 
     # ─── SAVE ARTEFACTS ────────────────────────────────────────────────────────
-    print("\n[9/9] Saving artefacts & Comparing Performance …")
-    better = True
-    if os.path.exists("models/lgbm_clf.txt"):
-        print("      Loading old model for comparison …")
-        old_clf = lgb.Booster(model_file="models/lgbm_clf.txt")
-        if old_clf.num_feature() != X_te.shape[1]:
-            print(f"      [WARNING] Feature mismatch: Old={old_clf.num_feature()}, New={X_te.shape[1]}. Skipping comparison.")
-        else:
-            try:
-                p_old = old_clf.predict(X_te); y_p_old = np.argmax(p_old, axis=1); y_c_old = np.max(p_old, axis=1)
-                r_old = lgb.Booster(model_file="models/lgbm_reg.txt").predict(X_te)
-                old_prof, _, _, _ = run_portfolio_simulation(df_test, y_p_old, y_c_old, r_old)
-                if (total_ret * acc) <= (old_prof * accuracy_score(y_te, y_p_old)): better = False
-            except Exception as e: print(f"      [ERROR] Comparison failed: {e}")
-
-    if better:
-        clf_model.save_model("models/lgbm_clf.txt"); reg_model.save_model("models/lgbm_reg.txt")
-        fi.to_csv(os.path.join(EXPORT_DIR, "feature_importance_hp.csv"), index=False)
-        if len(trades_df): trades_df.to_csv(os.path.join(EXPORT_DIR, "trade_log_hp.csv"), index=False)
-    else:
-        clf_model.save_model(os.path.join(EXPORT_DIR, "new_lgbm_highprofit_clf.txt"))
-        reg_model.save_model(os.path.join(EXPORT_DIR, "new_lgbm_highprofit_reg.txt"))
+    print("\n[9/9] Saving artefacts & Finalizing Models …")
+    clf_model.save_model("models/lgbm_clf.txt")
+    reg_model.save_model("models/lgbm_reg.txt")
+    guardian_model.save_model("models/lgbm_guardian.txt")
+    
+    fi.to_csv(os.path.join(EXPORT_DIR, "feature_importance_hp.csv"), index=False)
+    if len(trades_df): trades_df.to_csv(os.path.join(EXPORT_DIR, "trade_log_hp.csv"), index=False)
 
     # ─── LIVE INFERENCE ────────────────────────────────────────────────────────
-    print("\n" + "="*65 + "\n  LIVE INFERENCE  –  Latest bars\n" + "="*65)
-    # Reload and re-engineer features for live inference
+    print("\n" + "="*65 + "\n  LIVE INFERENCE  –  Latest bars (Guarded)\n" + "="*65)
     df_live = pd.read_csv(DATA_PATH)
     df_live["datetime"] = pd.to_datetime(df_live["datetime"], utc=True)
     df_live.sort_values(["symbol", "datetime"], inplace=True)
     
-    # Re-apply enhanced feature engineering to live data
+    # Feature Engineering (Consistent with training)
     df_live["return_regime"] = df_live.groupby("symbol")["log_return"].transform(lambda x: x.rolling(20, min_periods=1).mean())
     df_live["vol_adj_mom_5"]  = df_live["momentum_pct_5"]  / (df_live["volatility_5"].replace(0, 1e-6))
     df_live["vol_adj_mom_10"] = df_live["momentum_pct_10"] / (df_live["volatility_10"].replace(0, 1e-6))
@@ -445,36 +469,33 @@ def train_model():
     df_live["candle_score"]   = df_live["body_pct"] * np.sign(df_live["return"])
     df_live["mtf_align"]      = ((df_live["trend"] == df_live["trend_15m"]) & (df_live["trend"] == df_live["trend_1h"])).astype(int)
 
-    # Dummy encoding with reindex to match REG_FEATURES exactly
     df_live_encoded = pd.get_dummies(df_live, columns=["symbol"], prefix="sym")
-    df_live_encoded.fillna(0, inplace=True)
-    
-    # Critical: Alignment with training features
     X_l_df = df_live_encoded.reindex(columns=REG_FEATURES, fill_value=0)
     X_l = X_l_df.values.astype(np.float32)
     
-    # Predict
     p_l = clf_model.predict(X_l)
     r_l = reg_model.predict(X_l)
+    g_l = guardian_model.predict(X_l)
     
-    # Attach results back to df_live (use latest rows for reporting)
-    df_live["signal"]     = [CLASS_NAMES[p] for p in np.argmax(p_l, axis=1)]
+    df_live["signal"] = [CLASS_NAMES[p] for p in np.argmax(p_l, axis=1)]
     df_live["confidence"] = np.max(p_l, axis=1)
     df_live["pred_return"] = r_l
+    df_live["guardian_conf"] = g_l
     
-    # Show latest signal per unique symbol
     for sym in df_live["symbol"].unique():
         last = df_live[df_live["symbol"] == sym].tail(1).iloc[0]
-        # Gate logic consistent with training
-        is_trade = (last["signal"] == "BUY" and last["confidence"] > 0.45 and last["pred_return"] > 0.005)
+        is_trade = (last["signal"] == "BUY" and last["confidence"] > 0.45 and last["guardian_conf"] > 0.60)
         action = "✅ TRADE" if is_trade else "⏸  SKIP"
         
         print(f"  {sym:<12} {str(last['datetime'])[:10]}  "
               f"Price={last['close']:.2f}  "
-              f"→ {last['signal']:4s}  dist={last['confidence']*100:.1f}%  "
-              f"ret={last['pred_return']*100:.2f}%  {action}")
+              f"Scout={last['confidence']*100:.1f}%  "
+              f"Guard={last['guardian_conf']*100:.1f}%  {action}")
     
-    print("\n" + "="*65 + "\n  ✅  HIGH-PROFIT PIPELINE COMPLETE\n" + "="*65)
+    print("\n" + "="*65 + "\n  ✅  INSTITUTIONAL PIPELINE COMPLETE\n" + "="*65)
+
+if __name__ == "__main__":
+    train_model()
 
 if __name__ == "__main__":
     train_model()

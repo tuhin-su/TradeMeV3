@@ -2,7 +2,7 @@ import requests
 import json
 import pandas as pd
 import yfinance as yf
-from datetime import datetime
+from datetime import datetime, timedelta
 import time
 import os
 import logging
@@ -126,10 +126,32 @@ class DataCollector:
 
         return df
 
+    def _get_best_interval(self, start_dt: datetime) -> str:
+        """Determines the densest possible interval yfinance allows for a given start date."""
+        if start_dt is None: return "5m"
+        
+        days_ago = (datetime.now() - start_dt).days
+        if days_ago <= 58:  # Buffering 60d limit
+            return "5m"
+        if days_ago <= 720: # Buffering 730d limit
+            return "1h"
+        return "1d"
+
     def process_symbol(self, symbol, period=None, start=None, end=None):
-        # 🚀 Institutional Logic: For long history, we use 1d interval
-        is_long_backfill = start is not None
-        interval = "1d" if is_long_backfill else "5m"
+        # 🚀 Institutional Upgrade: Adaptive Density
+        if start:
+            interval = self._get_best_interval(start)
+        elif period:
+            # Resolve best interval based on period string (e.g. "60d", "2y")
+            days = 0
+            if "d" in period: days = int(period.replace("d", ""))
+            elif "y" in period: days = int(period.replace("y", "")) * 365
+            
+            if days > 0 and days <= 58: interval = "5m"
+            elif days > 0 and days <= 720: interval = "1h"
+            else: interval = "1d"
+        else:
+            interval = "5m"
         
         df_main = self.fetch_history(symbol, period=period, interval=interval, start=start, end=end)
 
@@ -143,10 +165,11 @@ class DataCollector:
             self.logger.info(f"Generating features for {db_symbol} [{interval}]...")
             feat_df = self.fg.generate(df_main, nifty_df=self.nifty_df)
 
-            # 🧠 3. Join Context (Only for 5m live/short backfill)
-            if not is_long_backfill:
-                df_15m = self.fetch_history(symbol, period=period, interval="15m")
-                df_1h = self.fetch_history(symbol, period=period, interval="1h")
+            # 🧠 3. Join Context (Only for 5m/15m segments)
+            if interval in ["5m", "15m"]:
+                target_period = period or "60d"
+                df_15m = self.fetch_history(symbol, period=target_period, interval="15m") if interval == "5m" else None
+                df_1h = self.fetch_history(symbol, period=target_period, interval="1h")
 
                 if df_15m is not None and not df_15m.empty:
                     f15 = self.fg.generate(df_15m).add_suffix("_15m")
@@ -164,12 +187,6 @@ class DataCollector:
                         left_on="datetime", right_on="datetime_1h", direction="backward"
                     )
             
-            # 🔥 Ensure MTF columns exist (default to 0 if long backfill)
-            mtf_cols = ["rsi_15m", "macd_pct_15m", "trend_15m", "rsi_1h", "macd_pct_1h", "trend_1h"]
-            for col in mtf_cols:
-                if col not in feat_df.columns:
-                    feat_df[col] = 0
-
             # 🎯 5. Labels
             feat_df = self.lg.generate(feat_df)
 
@@ -206,31 +223,59 @@ class DataCollector:
             return []
 
     def run_backfill(self):
-        end_year = datetime.now().year
-        start_year = end_year - config.app.backfill_years
-        
+        """Orchestrates historical data download based on config strategy."""
         symbols = self.load_symbols()
-        
-        for year in range(start_year, end_year + 1):
-            start_dt = datetime(year, 1, 1)
-            end_dt = datetime(year, 12, 31)
-            
-            if year == end_year:
-                end_dt = datetime.now()
+        end_dt = datetime.now()
+        start_year = end_dt.year - config.app.backfill_years
+        strategy = config.app.backfill_resolution
 
-            self.logger.info(f"📅 Processing Year Chunk: {year} ({start_dt.date()} to {end_dt.date()})")
-            
-            # 🚀 1. Fetch NIFTY Context for this year chunk
-            self.logger.info(f"Fetching NIFTY context for {year}...")
-            self.nifty_df = self.fetch_history("^NSEI", interval="1d", start=start_dt, end=end_dt)
-            
-            # 🚀 2. Process Symbols for this year chunk
-            for i, sym in enumerate(symbols):
-                self.logger.info(f"[{i+1}/{len(symbols)}] Year {year} -> {sym}")
-                self.process_symbol(sym, start=start_dt, end=end_dt)
-                time.sleep(0.5)
+        self.logger.info(f"📍 Starting Backfill [Strategy: {strategy}, Symbols: {len(symbols)}]")
 
-        self.logger.success(f"40-Year Backfill completed (Chunks: {start_year} to {end_year})")
+        # ── Phase 1: Historical Sweep (Year-by-Year) ──────────────────────────
+        if strategy in ["HYBRID", "1D"]:
+            self.logger.info(f"⏳ Phase 1: {config.app.backfill_years}Y Historical Sweep (1D)...")
+            for year in range(start_year, end_dt.year + 1):
+                self.logger.info(f"📅 1D Chunk: {year}")
+                s_dt = datetime(year, 1, 1)
+                e_dt = datetime(year, 12, 31) if year < end_dt.year else end_dt
+                
+                # Fetch NIFTY first for context
+                self.nifty_df = self.fetch_history("^NSEI", interval="1d", start=s_dt, end=e_dt)
+                
+                for sym in symbols:
+                    # Interval is 1d for deep history in Hybrid mode
+                    self.process_symbol(sym, start=s_dt, end=e_dt)
+                    time.sleep(0.1)
+            self.logger.success("✅ Phase 1 (1D Sweep) Completed.")
+
+        # ── Phase 2: High-Fidelity Overrides (1H and 5M) ──────────────────────
+        # 2a. 1H Overrides
+        if strategy in ["HYBRID", "1H"]:
+            try:
+                self.logger.info("🚀 Phase 2a: High-Fidelity Overrides (1H)")
+                h1_start = end_dt - timedelta(days=720)
+                self.logger.info(f"🕒 Fetching 1H Bars since {h1_start.date()}...")
+                self.nifty_df = self.fetch_history("^NSEI", interval="1h", period="730d")
+                for sym in symbols:
+                    self.process_symbol(sym, period="730d") 
+                    time.sleep(0.3)
+            except Exception as e:
+                self.logger.error(f"❌ Phase 2a Failed: {e}")
+
+        # 2b. 5M Overrides
+        if strategy in ["HYBRID", "5M"]:
+            try:
+                self.logger.info("🚀 Phase 2b: High-Fidelity Overrides (5M)")
+                m5_start = end_dt - timedelta(days=58)
+                self.logger.info(f"⚡ Fetching 5M Bars since {m5_start.date()}...")
+                self.nifty_df = self.fetch_history("^NSEI", interval="5m", period="60d")
+                for sym in symbols:
+                    self.process_symbol(sym, period="60d")
+                    time.sleep(0.3)
+            except Exception as e:
+                self.logger.error(f"❌ Phase 2b Failed: {e}")
+
+        self.logger.success(f"🎯 Backfill [{strategy}] completed.")
 
 if __name__ == "__main__":
     collector = DataCollector()

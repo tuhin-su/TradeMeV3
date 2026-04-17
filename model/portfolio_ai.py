@@ -59,13 +59,14 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+import lightgbm as lgb
+import os
+
 from config import cfg
 from model.engine import Signal
 from utils.logger import Logger
 
 _log = Logger("PortfolioAI")
-
-# ── Decision Constants are now in config.py (cfg.portfolio) ───────────────
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -84,6 +85,7 @@ class BuyOrder:
     kelly_frac:  float          # fraction of equity
     suggested_sl: float
     suggested_tp: float
+    guardian_conf: float
     reason:      str            # human-readable score breakdown
 
 
@@ -113,29 +115,7 @@ class PortfolioDecision:
 class PortfolioAI:
     """
     Portfolio-level decision engine.
-
-    Usage (from Executor._process_bar or a new batch loop):
-
-        portfolio_ai = PortfolioAI()
-
-        # Collect all signals for this bar-cycle
-        signals = {sym: engine.push(bar, broker.equity()) for sym, bar in bars.items()}
-
-        # Get portfolio decision
-        decision = portfolio_ai.decide(
-            signals        = signals,
-            bars           = bars,          # raw bar dicts with indicators
-            open_positions = broker.open_positions,
-            bars_held      = executor._bars_held,
-            current_equity = broker.equity(),
-            cash           = broker.cash,
-        )
-
-        # Execute
-        for sell in decision.sells:
-            broker.place_cover(sell.symbol, bars[sell.symbol]["close"], sell.reason)
-        for buy in decision.buys:
-            broker.place_buy(buy.symbol, buy.price, buy.kelly_frac, ...)
+    Now with 'The Guardian' Meta-Labeling filter.
     """
 
     def __init__(
@@ -161,11 +141,23 @@ class PortfolioAI:
         self.min_net_gain_pct = min_net_gain_pct or cfg.portfolio.min_net_gain_pct
         self.min_hold_bars    = cfg.model.min_hold_bars
         self.min_hold_conf    = cfg.portfolio.min_hold_confidence
+        
+        # Guardian Threshold (Hard Veto)
+        self.guardian_threshold = 0.60
 
         # Per-symbol state
         self._sell_streak:  Dict[str, int] = {}
-        self._cooldown:     Dict[str, int] = {}   # bars remaining before re-entry allowed
-        self._global_bar:   int            = 0    # total bars processed (for cooldown countdown)
+        self._cooldown:     Dict[str, int] = {}   
+        self._global_bar:   int            = 0    
+
+        # Load Guardian Model
+        self._guardian = None
+        if os.path.exists("models/lgbm_guardian.txt"):
+            try:
+                self._guardian = lgb.Booster(model_file="models/lgbm_guardian.txt")
+                _log.success("Guardian Meta-Model loaded successfully")
+            except Exception as e:
+                _log.error(f"Failed to load Guardian: {e}")
 
     # ── Main entry point ──────────────────────────────────────────────────────
 
@@ -305,6 +297,7 @@ class PortfolioAI:
                 kelly_frac   = round(kelly_frac, 4),
                 suggested_sl = sig.suggested_sl,
                 suggested_tp = sig.suggested_tp,
+                guardian_conf= sig.guardian_conf,
                 reason       = breakdown,
             )
             candidates.append((score, buy))
@@ -470,7 +463,7 @@ class PortfolioAI:
         score = float(np.clip(score, 0.0, 1.0))
 
         breakdown = (
-            f"score={score:.3f} "
+            f"score={score:.3f} GS={sig.guardian_conf:.2f} "
             f"[conf={s_conf:.2f} ret={s_ret:.2f} mtf={s_mtf:.0f} "
             f"mom={s_mom:.2f} vol={s_vol:.2f} rsi={s_rsi:.2f} risk=-{s_risk:.2f}]"
         )
@@ -589,7 +582,7 @@ class PortfolioAI:
         ]
         if d.buys:
             lines.append(f"BUY ({len(d.buys)}): " + "  ".join(
-                f"{b.symbol}@₹{b.price:.0f} qty={b.qty:.1f} score={b.score:.3f}"
+                f"{b.symbol}@₹{b.price:.0f} qty={b.qty:.1f} score={b.score:.3f} GS={b.guardian_conf:.2f}"
                 for b in d.buys
             ))
         if d.sells:

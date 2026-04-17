@@ -113,6 +113,8 @@ class AppConfig:
     log_level:        int  = field(default_factory=lambda: int(os.getenv("LOG_LEVEL", "3")))
     data_export_path: str  = field(default_factory=lambda: os.getenv("DATA_EXPORT_PATH", "./exports/data_sheet.csv"))
     backfill_years:   int  = field(default_factory=lambda: int(os.getenv("BACKFILL_YEARS", "3")))
+    backfill_resolution: str = field(default_factory=lambda: os.getenv("BACKFILL_RESOLUTION", "HYBRID").upper())
+    backfill_allow_approx: bool = field(default_factory=lambda: _bool(os.getenv("BACKFILL_ALLOW_APPROX"), True))
     health_port:      int  = field(default_factory=lambda: int(os.getenv("HEALTH_PORT", "8080")))
     bar_granularity:  str  = field(default_factory=lambda: os.getenv("BAR_GRANULARITY", "5m"))
     market_open:      str  = field(default_factory=lambda: os.getenv("MARKET_OPEN", "09:15"))
