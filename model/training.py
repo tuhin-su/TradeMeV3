@@ -93,6 +93,12 @@ def run_portfolio_simulation(df_test, y_pred, y_conf, pred_ret_te):
             atr_now   = df_test.loc[i, "atr_14"]
             date_now  = df_test.loc[i, "datetime"]
             
+            # Safety initialization if missing
+            if pos_sym not in peak_prices:
+                peak_prices[pos_sym] = pos["entry"]
+            if pos_sym not in entry_bars:
+                entry_bars[pos_sym] = i
+                
             # Update peak price
             peak_prices[pos_sym] = max(peak_prices[pos_sym], price_now)
             

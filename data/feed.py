@@ -143,18 +143,11 @@ def _build_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
     # ── RSI ───────────────────────────────────────────────────────────────────
     df["rsi"]    = _rsi(c, 14).fillna(50)
-    df["rsi_15m"] = _rsi(c, 15).fillna(50)   # proxy: 15-bar RSI
-    df["rsi_1h"]  = _rsi(c, 60).fillna(50)   # proxy: 60-bar RSI
 
     # ── MACD ──────────────────────────────────────────────────────────────────
     macd_val, macd_sig       = _macd(c)
     df["macd_pct"]           = (macd_val / c.replace(0,1e-9)).fillna(0)
     df["macd_signal_pct"]    = (macd_sig  / c.replace(0,1e-9)).fillna(0)
-    # 15m / 1h proxies (shorter / longer windows)
-    m15, s15                 = _macd(c, 6, 13, 5)
-    df["macd_pct_15m"]       = (m15 / c.replace(0,1e-9)).fillna(0)
-    m1h, s1h                 = _macd(c, 20, 50, 10)
-    df["macd_pct_1h"]        = (m1h / c.replace(0,1e-9)).fillna(0)
 
     # ── ATR ───────────────────────────────────────────────────────────────────
     df["atr_14"] = _atr(h, l, c, 14).fillna(0)
@@ -191,8 +184,6 @@ def _build_indicators(df: pd.DataFrame) -> pd.DataFrame:
     # ── Trend flags ───────────────────────────────────────────────────────────
     sma20         = c.rolling(20, min_periods=1).mean()
     df["trend"]   = (c > sma20).astype(int)
-    df["trend_15m"] = (c > c.rolling(15, min_periods=1).mean()).astype(int)
-    df["trend_1h"]  = (c > c.rolling(60, min_periods=1).mean()).astype(int)
 
     # ── Time features ─────────────────────────────────────────────────────────
     if "datetime" in df.columns:
@@ -216,7 +207,7 @@ def _build_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["return_regime"]  = df["log_return"].rolling(20, min_periods=1).mean().fillna(0)
     df["vol_adj_mom_5"]  = df["momentum_pct_5"] / df["volatility_5"].replace(0, 1e-6)
     df["vol_adj_mom_10"] = df["momentum_pct_10"] / df["volatility_10"].replace(0, 1e-6)
-    df["rsi_divergence"] = df["rsi"] - df["rsi_1h"]
+    df["rsi_divergence"] = df["rsi"] - df["rsi"].rolling(10).mean() # simplified
     df["macd_cross"]     = df["macd_pct"] - df["macd_signal_pct"]
     df["vwap_atr_dist"]  = (c - df["vwap"]) / df["atr_14"].replace(0, 1e-6)
     df["bb_squeeze"]     = (
@@ -225,9 +216,6 @@ def _build_indicators(df: pd.DataFrame) -> pd.DataFrame:
     vol_ma5  = v.rolling(5,  min_periods=1).mean()
     df["vol_trend"]    = (vol_ma5 / vol_ma20).fillna(1.0)
     df["candle_score"] = df["body_pct"] * np.sign(df["return"])
-    df["mtf_align"]    = (
-        (df["trend"] == df["trend_15m"]) & (df["trend"] == df["trend_1h"])
-    ).astype(int)
 
     df.fillna(0, inplace=True)
     return df
