@@ -252,37 +252,40 @@ class PortfolioAI:
             # ── Cooldown gate: don't re-enter too soon after exit ─────────────
             if sym in self._cooldown:
                 decision.skipped.append(sym)
-                _log.debug(f"[SKIP] {sym}  cooldown={self._cooldown[sym]} bars remaining")
+                _log.info(f"[SKIP] {sym:<10} | Cooldown active ({self._cooldown[sym]} bars left)")
                 continue
 
             # ── Net-gain gate: skip if expected profit < round-trip costs ─────
             net_expected = sig.pred_return - cfg.portfolio.brokerage_roundtrip
             if net_expected < self.min_net_gain_pct:
                 decision.skipped.append(sym)
-                _log.debug(
-                    f"[SKIP] {sym}  net_gain={net_expected*100:.2f}% < "
-                    f"min={self.min_net_gain_pct*100:.1f}% (pred={sig.pred_return*100:.2f}%)"
+                _log.info(
+                    f"[SKIP] {sym:<10} | Net gain too low ({net_expected*100:.2f}%) < "
+                    f"min={self.min_net_gain_pct*100:.2f}% (pred={sig.pred_return*100:.2f}%)"
                 )
                 continue
 
             score, breakdown = self._score_candidate(sig, bar)
             if score < self.min_buy_score:
                 decision.skipped.append(sym)
-                _log.debug(f"[SKIP] {sym}  score={score:.3f} < min={self.min_buy_score}")
+                _log.info(f"[SKIP] {sym:<10} | Composite score low ({score:.3f}) < min={self.min_buy_score}")
                 continue
 
             # Block new buys in BEAR regime unless score is very high
             if decision.regime == "BEAR" and score < 0.65:
                 decision.skipped.append(sym)
-                _log.info(f"[SKIP] {sym}  BEAR regime block  score={score:.3f}")
+                _log.info(f"[SKIP] {sym:<10} | BEAR regime block (score {score:.3f} < 0.65)")
                 continue
 
             # Size the position
             kelly_frac, qty, pos_val = self._size_position(
                 sig, bar, score, current_equity, cash, decision.deployed
             )
-            if qty <= 0 or pos_val < 100:
+            if qty <= 0:
                 decision.skipped.append(sym)
+                _log.info(
+                    f"[SKIP] {sym:<10} | Position size below minimum (₹{self.min_position_inr:,.0f} floor)"
+                )
                 continue
 
             buy = BuyOrder(
@@ -321,10 +324,11 @@ class PortfolioAI:
                 continue
             if deployed_now + (buy.position_val / current_equity) > self.max_deploy_pct:
                 decision.skipped.append(buy.symbol)
-                _log.info(f"[SKIP] {buy.symbol}  capital limit  deployed={deployed_now:.1%}")
+                _log.info(f"[SKIP] {buy.symbol:<10} | Portfolio capacity reached (deployed={deployed_now:.1%})")
                 continue
             if buy.position_val > cash_remaining:
                 decision.skipped.append(buy.symbol)
+                _log.info(f"[SKIP] {buy.symbol:<10} | Insufficient cash (need ₹{buy.position_val:,.0f})")
                 continue
 
             decision.buys.append(buy)

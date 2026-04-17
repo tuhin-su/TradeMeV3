@@ -434,15 +434,13 @@ class Engine:
         )
 
     def _evaluate_gates(self, action: str, confidence: float, pred_ret: float, prob_buy: float):
-        # Use the lower of config gate and 0.50 — DART 3-class BUY softmax
-        # realistically peaks at ~0.55; the default cfg gate of 0.65 produces
-        # zero executable signals. pred_return_gate is also relaxed to 0.5%.
-        eff_conf_gate = min(self.confidence_gate, 0.50)
-        eff_ret_gate  = min(self.pred_return_gate, 0.005)
-        if prob_buy < eff_conf_gate:
-            return False, f"p_buy({prob_buy*100:.1f}%) < gate({eff_conf_gate*100:.0f}%)"
-        if pred_ret < eff_ret_gate:
-            return False, f"pred_ret({pred_ret*100:.2f}%) < gate({eff_ret_gate*100:.1f}%)"
+        # Strictly follow the configured gates.
+        # NOTE: DART 3-class softmax usually peaks at ~0.55. If confidence_gate
+        # is > 0.60, BUY signals may be extremely rare.
+        if prob_buy < self.confidence_gate:
+            return False, f"p_buy({prob_buy*100:.1f}%) < gate({self.confidence_gate*100:.1f}%)"
+        if pred_ret < self.pred_return_gate:
+            return False, f"pred_ret({pred_ret*100:.2f}%) < gate({self.pred_return_gate*100:.2f}%)"
         if action == "SELL":
             return False, "Model predicts SELL"
         return True, f"Gate cleared — BUY  conf={confidence*100:.1f}%"
