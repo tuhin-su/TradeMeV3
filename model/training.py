@@ -225,6 +225,13 @@ def train_model():
     print(f"      {len(df):,} rows | {df['symbol'].nunique()} stocks | "
         f"{df['datetime'].min().date()} → {df['datetime'].max().date()}")
 
+    # ── Self-Healing: Check for Meta-Labels ────────────────────────────────────
+    if "meta_label" not in df.columns:
+        print("      [SELF-HEAL] 'meta_label' missing. Regenerating TBM labels...")
+        from engine.labels import LabelGenerator
+        df = LabelGenerator().generate(df)
+        print(f"      [SELF-HEAL] Labels restored. New shape: {df.shape}")
+
     # ─── ENHANCED FEATURE ENGINEERING ─────────────────────────────────────────
     print("\n[2/9] Feature engineering (enhanced) …")
     df["return_regime"] = df.groupby("symbol")["log_return"].transform(
