@@ -70,9 +70,8 @@ services:
   executor:
     <<: *app-base
     container_name: trademe-executor
-    # Replay the most recent trading day in data_sheet.csv at 50 bars/sec
-    # Remove --max-bars 0 for unlimited; use --live for real Yahoo Finance feed
-    command: python main.py executor --max-bars 0 --speed 50
+    # Default: Start the Live Trading loop (runs indefinitely)
+    command: python main.py executor --max-bars 0
     ports:
       - "${HEALTH_PORT:-8080}:8080"
     healthcheck:

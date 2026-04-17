@@ -356,25 +356,43 @@ class PortfolioAI:
         price = float(bar.get("close", pos.current_price or pos.entry_price))
         pos.mark(price)
 
-        # Hard stops (immediate)
+        # 1. Hard stops (Emergency Only)
         if price <= pos.stop_loss:
             return "SL_HIT"
         if price >= pos.take_profit:
             return "TP_HIT"
 
-        # Max hold time
+        # 2. Max hold time
         if bars_held >= self.max_hold_bars:
             return "MAX_HOLD"
 
-        # ── Reality Guard: Inertia (Min Hold Bars) ─────────────────────────────
-        # A real trader doesn't sell immediately after buying unless SL is hit.
+        # 3. AI-DRIVEN DYNAMIC EXITS (Alpha Exit)
+        if sig:
+            # Rule A: Negative Momentum Prediction
+            # Exit if model predicts a significant drop even if we are still in profit
+            if sig.pred_return < -0.001 and pos.unrealised_pct > -0.003:
+                return "AI_NEG_MOMENTUM"
+
+            # Rule B: Confidence Decay (Profit Booking)
+            # If we have a profit > 0.2% and AI confidence drops below floor, secure the bag.
+            if pos.unrealised_pct > 0.002 and sig.prob_buy < self.min_hold_conf:
+                return "AI_PROFIT_PROTECT"
+
+        # 4. VOLATILITY TRAILING STOP (Trailing SL)
+        # Uses ATR to follow the price up. ATR-based exit is more robust than hard %.
+        atr = float(bar.get("atr_14", 0))
+        if atr > 0:
+            # Exit if price drops more than 2.0x ATR from the peak price
+            # This allows the stock "room to breathe" while locking in runners
+            if price < (pos.high_price - 2.0 * atr):
+                return "VOL_TRAILING_STOP"
+
+        # 5. Reality Guard: Inertia (Min Hold Bars)
         if bars_held < self.min_hold_bars:
             return None
 
-        # Consecutive SELL signals from model
+        # 6. Consecutive SELL signals from model
         if sig and sig.action == "SELL":
-            # Only count as a "real" sell signal if it's below our hold-confidence floor
-            # This prevents panic-selling on tiny model noise.
             if sig.prob_buy < self.min_hold_conf:
                 streak = self._sell_streak.get(sym, 0) + 1
                 self._sell_streak[sym] = streak
@@ -385,11 +403,11 @@ class PortfolioAI:
         else:
             self._sell_streak[sym] = 0
 
-        # Regime-based exit: BEAR market + losing position
+        # 7. Regime-based exit: BEAR market + losing position
         if regime == "BEAR" and pos.unrealised_pct < -0.005:
             return "REGIME_BEAR"
 
-        # Trim oversized winner (position > 25% of equity and up >5%)
+        # Trim oversized winners
         if (pos.market_value() / equity) > self.max_single_pct and pos.unrealised_pct > 0.05:
             return "TRIM"
 

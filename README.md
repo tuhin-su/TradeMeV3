@@ -79,8 +79,9 @@ All commands go through `main.py`:
 
 | Command | Description |
 |---|---|
-| `python main.py executor` | Replay paper trading |
-| `python main.py executor --live` | Live paper trading |
+| `python main.py executor` | Live paper trading (default) |
+| `python main.py executor --replay` | Replay last market day (In-RAM Sandbox) |
+| `python main.py executor --replay --date YYYY-MM-DD` | Replay specific historical day |
 | `python main.py pipeline` | Run collect + export + train once |
 | `python main.py pipeline --schedule` | Daily scheduled pipeline |
 | `python main.py train` | Train from existing data_sheet.csv |
@@ -95,7 +96,8 @@ All commands go through `main.py`:
 ```
 python main.py executor --help
 
-  --live            Use live Yahoo Finance feed (default: replay)
+  --replay          Use historical replay mode (default: live)
+  --date YYYY-MM-DD Replay a specific day (default: last market day)
   --speed FLOAT     Replay bars/sec (default: 50)
   --max-bars INT    Stop after N bars (0 = unlimited)
   --balance FLOAT   Starting capital in ₹ (default: from config)

@@ -607,6 +607,13 @@ class NSELiveFeed:
             time_counts = dt_ist.dt.time.nunique()
             is_daily = (time_counts == 1)
         
+        # ── Intelligence: Automatic Intraday Fallback ─────────────────────────
+        if is_daily and not self.replay_today:
+             logger.warning("Detected Daily bars in CSV. Fallback to Intraday download for 'Live Feel'...")
+             self.replay_today = True
+             yield from self._replay_stream()
+             return 
+             
         if not is_daily:
             market_open  = pd.Timestamp("09:15", tz=ist).time()
             market_close = pd.Timestamp("15:30", tz=ist).time()
@@ -615,7 +622,7 @@ class NSELiveFeed:
             if not df_all.empty:
                 dt_ist = df_all["datetime"].dt.tz_convert(ist)
         else:
-            logger.info(f"Detected Daily bars (Time-of-day: {dt_ist.iloc[0].time()}) — bypassing market hours filter.")
+            logger.info(f"Using Daily bars (Time-of-day: {dt_ist.iloc[0].time()})")
 
         if df_all.empty:
             logger.error("No bars remaining after filtering. Check your data range and symbol settings.")
@@ -636,17 +643,35 @@ class NSELiveFeed:
         if replay_day is None:
             # Use the most recent trading day in the CSV
             most_recent_date = dt_ist.max().date()
-            df_all = df_all[dt_ist.dt.date == most_recent_date].reset_index(drop=True)
-            logger.info(f"Replaying most recent trading day: {most_recent_date}")
+            replay_day = most_recent_date
+            logger.info(f"Automatically selecting last trading day: {most_recent_date}")
 
-        total = len(df_all)
-        n_sym = df_all["symbol"].nunique()
-        logger.info(f"  {total:,} bars to replay across {n_sym} symbols")
+        # ── Execution: Stream Target Day while maintaining history warm-up ──
+        # We only EMIT bars for the target day, but we use the earlier bars
+        # in the CSV/Dataframe to warm up the technical indicators.
+        target_day_str = str(replay_day)
+        df_target      = df_all[dt_ist.dt.date.astype(str) == target_day_str]
+        
+        if df_target.empty:
+            logger.error(f"Target day {target_day_str} not found in dataset.")
+            return
 
-        grouped   = df_all.groupby("datetime")
+        target_times = df_target["datetime"].unique()
+        logger.info(f"Replaying {len(df_target):,} bars for {target_day_str} across {df_target['symbol'].nunique()} symbols")
+        
+        grouped = df_all.groupby("datetime")
         sleep_time = 1.0 / max(self.replay_speed, 0.001)
 
         for dt, group in grouped:
+            # Only process if this bar is part of our target replay day
+            if dt not in target_times:
+                # Still push to history for warm-up, but don't yield (don't "emit" to executor)
+                for _, row in group.iterrows():
+                    sym = row["symbol"]
+                    if sym not in self._history: self._history[sym] = pd.DataFrame()
+                    self._history[sym] = pd.concat([self._history[sym], pd.DataFrame([row])], ignore_index=True).tail(self.history_bars + 10)
+                continue
+
             batch = {}
             for _, row in group.iterrows():
                 sym = row["symbol"]
@@ -746,14 +771,27 @@ class NSELiveFeed:
         
         df_all = pd.concat(dfs).sort_values("datetime").reset_index(drop=True)
         
-        # Finally, scope to only the most recent trading day found in this fresh download
+        # Finally, scope to only the desired day or the most recent
         ist = pytz.timezone("Asia/Kolkata")
         dt_ist = df_all["datetime"].dt.tz_convert(ist)
-        most_recent_date = dt_ist.max().date()
         
-        df_day = df_all[dt_ist.dt.date == most_recent_date].reset_index(drop=True)
-        logger.info(f"Prepared {len(df_day)} bars for {most_recent_date}")
-        return df_day
+        target_day = getattr(self, "replay_day", None)
+        if target_day:
+            df_day = df_all[dt_ist.dt.date.astype(str) == str(target_day)].reset_index(drop=True)
+            if df_day.empty:
+                logger.warning(f"No 5m bars found for date {target_day} in download. Fallback to most recent.")
+                target_day = None
+            else:
+                logger.info(f"Prepared {len(df_day)} bars for specific date: {target_day}")
+                return df_day
+                
+        if target_day is None:
+            most_recent_date = dt_ist.max().date()
+            df_day = df_all[dt_ist.dt.date == most_recent_date].reset_index(drop=True)
+            logger.info(f"Prepared {len(df_day)} bars for most recent day: {most_recent_date}")
+            return df_day
+            
+        return df_all
 
     # ── Utility ───────────────────────────────────────────────────────────────
 

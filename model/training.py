@@ -81,7 +81,57 @@ def run_portfolio_simulation(df_test, y_pred, y_conf, pred_ret_te):
                 return s
         return "UNKNOWN"
 
-    for i in range(len(df_test) - HOLD_BARS):
+    # Track peak prices for trailing stops
+    peak_prices = {}
+    entry_bars  = {}
+
+    for i in range(len(df_test)):
+        # 1. Update existing positions (Mark to Market & Check Exits)
+        to_close = []
+        for pos_sym, pos in open_pos.items():
+            price_now = df_test.loc[i, "close"]
+            atr_now   = df_test.loc[i, "atr_14"]
+            date_now  = df_test.loc[i, "datetime"]
+            
+            # Update peak price
+            peak_prices[pos_sym] = max(peak_prices[pos_sym], price_now)
+            
+            # Current unrealised return
+            ret_pct = (price_now - pos["entry"]) / pos["entry"]
+            held_bars = i - entry_bars[pos_sym]
+            
+            # Exit Conditions (MUST match portfolio_ai.py)
+            reason = None
+            if price_now <= pos["entry"] * (1 + STOP_LOSS): reason = "SL_HIT"
+            elif price_now >= pos["entry"] * (1 + TAKE_PROFIT): reason = "TP_HIT"
+            elif held_bars >= HOLD_BARS: reason = "MAX_HOLD"
+            # AI Rules
+            elif y_pred[i] == 0 and ret_pct > -0.003 and pred_ret_te[i] < -0.001: reason = "AI_NEG_MOMENTUM"
+            elif ret_pct > 0.002 and y_conf[i] < 0.45: reason = "AI_PROFIT_PROTECT"
+            # Volatility Trailing
+            elif atr_now > 0 and price_now < (peak_prices[pos_sym] - 2.0 * atr_now): reason = "VOL_TRAILING_STOP"
+            
+            if reason:
+                exit_px = price_now * (1 - SLIPPAGE - BROKERAGE)
+                actual_ret = (exit_px - pos["entry"]) / pos["entry"]
+                pnl = pos["shares"] * (exit_px - pos["entry"])
+                balance += pnl
+                to_close.append(pos_sym)
+                trades.append({
+                    "date": date_now, "symbol": pos_sym, "signal": "BUY",
+                    "entry": pos["entry"], "exit": exit_px, "ret_pct": actual_ret * 100,
+                    "pnl": pnl, "balance": balance, "confidence": pos["conf"], 
+                    "pred_ret": pos["pred_ret"], "reason": reason
+                })
+        
+        for s in to_close: 
+            del open_pos[s]
+            del peak_prices[s]
+            del entry_bars[s]
+
+        # 2. Open new positions
+        if i >= len(df_test) - 1: continue # No room for next bar
+        
         sym        = get_symbol(i)
         signal     = y_pred[i]
         confidence = y_conf[i]
@@ -89,23 +139,24 @@ def run_portfolio_simulation(df_test, y_pred, y_conf, pred_ret_te):
         price_now  = df_test.loc[i, "close"]
         date_now   = df_test.loc[i, "datetime"]
 
-        # Close positions
-        to_close = []
-        for pos_sym, pos in open_pos.items():
-            future_idx = min(i + HOLD_BARS, len(df_test) - 1)
-            fp = df_test.loc[future_idx, "close"]
-            raw_ret = (fp - pos["entry"]) / pos["entry"]
-            actual_ret = max(STOP_LOSS, min(TAKE_PROFIT, raw_ret))
-            exit_px    = pos["entry"] * (1 + actual_ret) * (1 - SLIPPAGE - BROKERAGE)
-            pnl        = pos["shares"] * (exit_px - pos["entry"])
-            balance   += pnl
-            to_close.append(pos_sym)
-            trades.append({
-                "date": date_now, "symbol": pos_sym, "signal": "BUY",
-                "entry": pos["entry"], "exit": exit_px, "ret_pct": actual_ret * 100,
-                "pnl": pnl, "balance": balance, "confidence": pos["conf"], "pred_ret": pos["pred_ret"]
-            })
-        for s in to_close: del open_pos[s]
+        _eff_conf_gate = max(CONFIDENCE_GATE, 0.40)
+        _eff_ret_gate  = 0.002
+        if (signal == 2 and confidence > _eff_conf_gate and pred_r > _eff_ret_gate
+                and sym not in open_pos and len(open_pos) < MAX_POSITIONS):
+            
+            # Simple Kelly or fixed fractional
+            p_win, p_lose = confidence, 1 - confidence
+            b = 1.5 # assumed average win/loss ratio for sizing
+            kelly = max(0, (p_win * b - p_lose) / b)
+            kelly = min(kelly * KELLY_FRACTION, POSITION_PCT)
+            
+            position_val = balance * kelly
+            entry_cost = price_now * (1 + SLIPPAGE + BROKERAGE)
+            shares = position_val / entry_cost
+            if shares > 0 and position_val >= 100:
+                open_pos[sym] = {"entry": price_now, "shares": shares, "conf": confidence, "pred_ret": pred_r}
+                peak_prices[sym] = price_now
+                entry_bars[sym] = i
         
         # Open positions
         _eff_conf_gate = min(CONFIDENCE_GATE, 0.50)

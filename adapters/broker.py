@@ -118,6 +118,7 @@ class Position:
     charges_in:    float   # full statutory charges paid on entry
 
     current_price:  float = 0.0
+    high_price:     float = 0.0
     unrealised_pnl: float = 0.0
     unrealised_pct: float = 0.0
 
@@ -127,6 +128,9 @@ class Position:
 
     def mark(self, price: float):
         self.current_price  = price
+        if self.high_price == 0 or price > self.high_price:
+            self.high_price = price
+            
         self.unrealised_pnl = self.qty * (price - self.entry_price)
         self.unrealised_pct = (price - self.entry_price) / self.entry_price if self.entry_price else 0.0
 
@@ -227,11 +231,13 @@ class FakeBroker(Broker):
         self,
         initial_balance: float | None = None,
         data_dir:        str          = DATA_DIR,
+        in_memory:       bool         = False,
     ):
         self._initial_balance = initial_balance if initial_balance is not None else cfg.model.initial_balance
         self.data_dir         = data_dir
+        self.in_memory        = in_memory
 
-        self._lock             = threading.Lock()
+        self._lock             = threading.RLock()
         self._cash:            float                  = self._initial_balance
         self.realised_pnl:     float                  = 0.0
         self._open_positions:  Dict[str, Position]    = {}
@@ -249,7 +255,10 @@ class FakeBroker(Broker):
         self._save_pending  = False
 
         os.makedirs(data_dir, exist_ok=True)
-        self._restore()
+        if not self.in_memory:
+            self._restore()
+        else:
+            logger.info("FakeBroker running in MEMORY-ONLY mode (Replay Sandbox)")
 
         logger.info(
             f"FakeBroker ready — balance: ₹{self._cash:,.2f}  "
@@ -360,11 +369,14 @@ class FakeBroker(Broker):
             symbol = order.symbol
             price  = prices.get(symbol)
             if not price:
+                logger.info(f"[{symbol}] Pending fill skipped: No price data in current bar (waiting for next)")
                 continue
 
+            logger.info(f"[{symbol}] Processing pending {order.side} fill @ ₹{price:.2f} ...")
             success = self._process_fill(order, price)
             if success:
                 to_remove.append(order)
+                logger.info(f"[{symbol}] {order.side} order successfully FILLED")
 
         for o in to_remove:
             if o in self._pending_orders:
@@ -388,6 +400,7 @@ class FakeBroker(Broker):
             if total_cost > (self._cash + 10): # +10 allowance
                 order.status = "REJECTED"
                 order.reject_reason = "Insufficient cash at fill time"
+                logger.warning(f"[{symbol}] Entry REJECTED: Need ₹{total_cost:,.2f}, have ₹{self._cash:,.2f}")
                 return True
 
             # Actually fill
@@ -454,11 +467,24 @@ class FakeBroker(Broker):
             # 1. Fill pending orders from previous bar using latest prices
             self._fill_pending(prices)
 
-            # 2. Update existing positions & cache prices
+            # 2. Update existing positions & check for SL/TP hits
+            to_exit = []
             for sym, price in prices.items():
                 self._last_prices[sym] = price
                 if sym in self._open_positions:
+                    # Update MTM for the position
                     self._open_positions[sym].mark(price)
+                    
+                    # Check for SL/TP hit
+                    event = self.check_sl_tp(sym, price)
+                    if event:
+                        to_exit.append((sym, price, event))
+
+            # 3. Execute automatic exits
+            for sym, price, event in to_exit:
+                logger.warning(f"[{sym}] {event} DETECTED @ ₹{price:.2f} — triggering automatic cover trade")
+                self.place_cover(sym, price, reason=event)
+
             self._save()
 
     # ── Metrics ───────────────────────────────────────────────────────────────
@@ -678,6 +704,8 @@ class FakeBroker(Broker):
     # ── Persistence ───────────────────────────────────────────────────────────
 
     def _save(self):
+        if self.in_memory:
+            return
         if not self._save_pending:
             self._save_pending = True
             self._save_executor.submit(self._do_save)

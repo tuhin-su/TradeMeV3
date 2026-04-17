@@ -35,7 +35,6 @@ from data.feed import NSELiveFeed
 from adapters.mq import publish, Q_TRADES, Q_ALERTS, Q_ERRORS
 from utils.logger import Logger
 from utils.market import market_cal
-from services.health import HealthService
 
 _log = Logger("Executor")
 
@@ -94,10 +93,12 @@ class Executor:
         max_hold_bars:   int  = None,
         sell_on_signal:  bool = True,
         dashboard_every: int  = 1,
+        db:              Optional[Database] = None,
     ):
         self.engine          = engine
         self.broker          = broker
         self.feed            = feed
+        self.db              = db
         self.max_hold_bars   = max_hold_bars or cfg.model.hold_bars
         self.sell_on_signal  = sell_on_signal
         self.dashboard_every = dashboard_every
@@ -236,6 +237,8 @@ class Executor:
             current_cash   *= cfg.risk.mtf_multiplier
         
         # 0. Sync Broker orders (check PENDING → FILLED)
+        prices = {sym: float(bar["close"]) for sym, bar in bars.items() if "close" in bar}
+        self.broker.mark_to_market(prices)
         self.broker.sync_orders()
         
         # 1. Update Exchange with latest market data (for simulations)
@@ -285,12 +288,9 @@ class Executor:
             self._sells_executed += 1
             self._publish_trade(order, sym, sell.reason)
 
-        # 4. Update MTM for remaining holds
-        remaining_holds = {sym: float(bars[sym]["close"]) for sym in decision.holds if sym in bars}
-        if remaining_holds:
-            self.broker.mark_to_market(remaining_holds)
-            for sym in remaining_holds:
-                self._bars_held[sym] = self._bars_held.get(sym, 0) + 1
+        # 4. Update Bars Held counter
+        for sym in decision.holds:
+            self._bars_held[sym] = self._bars_held.get(sym, 0) + 1
 
         # 5. Execute BUYs
         for buy in decision.buys:
@@ -370,9 +370,8 @@ class Executor:
             payload.update({"event_reason": reason, "ts": self._now()})
             publish(f"trade.{reason.lower()}", payload)
 
-            db = _get_db()
-            if db:
-                db.insert_trade({
+            if self.db:
+                self.db.insert_trade({
                     "order_id":    payload.get("order_id", ""),
                     "symbol":      sym,
                     "side":        payload.get("side", ""),
@@ -443,7 +442,7 @@ def _parse_args():
     p.add_argument("--max-hold",  type=int,   default=cfg.model.hold_bars)
     p.add_argument("--data-dir",  default="broker_data")
     p.add_argument("--replay-csv",default=cfg.app.data_export_path)
-    p.add_argument("--replay-day", default=None, help="Replay specific date YYYY-MM-DD (default: most recent day in CSV)")
+    p.add_argument("--replay-day", "--date", default=None, help="Replay specific date YYYY-MM-DD (default: most recent day in CSV)")
     p.add_argument("--today",      action="store_true", help="Download today's data directly from market for replay")
     p.add_argument("--fresh",     action="store_true",  help="Wipe broker state")
     return p.parse_args()
@@ -474,7 +473,7 @@ def main():
         broker = SimulatedBroker(exchange=ex, initial_balance=args.balance)
     else:
         _log.info("Simple paper trading mode — Initializing FakeBroker ...")
-        broker = FakeBroker(initial_balance=args.balance, data_dir=args.data_dir)
+        broker = FakeBroker(initial_balance=args.balance, data_dir=args.data_dir, in_memory=args.replay)
 
     # ── Startup Identify ──────────────────────────────────────────────────────
     is_live_trade = cfg.broker.live_trade
@@ -494,13 +493,13 @@ def main():
         replay_today=args.today,
     )
 
-    # ── Health Service ────────────────────────────────────────────────────────
-    health = HealthService(engine=engine, db=_get_db(), mq=True if _mq_available else None)
-    health.start()
+    # ── Database Connection (Sandboxed for replay) ────────────────────────────
+    db_conn = _get_db() if not args.replay else None
 
     executor = Executor(
         engine=engine, broker=broker, feed=feed,
         max_hold_bars=args.max_hold,
+        db=db_conn,
     )
     executor.run(max_bars=args.max_bars if args.max_bars > 0 else None)
 
