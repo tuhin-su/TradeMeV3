@@ -124,21 +124,67 @@ The system is configured for **High-Fidelity Paper Trading**, ensuring that pape
 
 ## Configuration
 
-All configuration lives in `.env`.  Key parameters:
+All configuration lives in `.env`. Key parameters are defined below:
 
+### 1. Integrations & Auth (API & Alerts)
 | Variable | Default | Description |
 |---|---|---|
-| `INITIAL_BALANCE` | `100000` | Recommended floor for professional testing |
-| `CONFIDENCE_GATE` | `0.40` | Min BUY probability to enter |
-| `PRED_RETURN_GATE` | `0.002` | Min predicted 5-bar return (0.2%) |
-| `STOP_LOSS` | `-0.03` | Hard stop (-3%) |
-| `TAKE_PROFIT` | `0.08` | Take profit (+8%) |
-| `KELLY_FRACTION` | `1.0` | Full Kelly (default) |
-| `SIM_LATENCY_MIN_MS` | `200` | Min retail bridge round-trip delay |
-| `LIVE_TRADE` | `false` | Set `true` only with real credentials |
+| `API_KEY` | - | Angel One SmartAPI Key |
+| `CLIENT_ID` | - | Angel One Client ID |
+| `PASSWORD` | - | Angel One login MPIN/Password |
+| `TOTP_SECRET` | - | 2FA Secret Key for TOTP generation |
+| `LIVE_TRADE` | `false` | **Safety Toggle.** Set `true` to execute real orders. |
+| `TELEGRAM_BOT_TOKEN` | - | Telegram bot token for alerting |
+| `TELEGRAM_USERNAME` | - | Your Telegram handle to route alerts |
 
-> **Important:** `CONFIDENCE_GATE` and `PRED_RETURN_GATE` must match the values  
-> used during training for backtested performance to carry through to live trading.
+### 2. Infrastructure (DB & Queue)
+| Variable | Default | Description |
+|---|---|---|
+| `DB_PASS` | `changeme` | PostgreSQL password |
+| `RABBITMQ_PASS` | `changeme` | RabbitMQ password |
+| `DB_POOL_MAX` | `10` | Max simultaneous DB connections |
+
+### 3. Application Engine & Schedule
+| Variable | Default | Description |
+|---|---|---|
+| `LOG_LEVEL` | `3` | `1=ERROR`, `2=WARN`, `3=INFO`, `4=SUCCESS`, `5=DEBUG` |
+| `BAR_GRANULARITY` | `5m` | Timeframe for OHLCV bars (Recommended: `5m` or `15m`) |
+| `TARGET_HOUR` | `15` | Hour (24h) to run the daily pipeline |
+| `TARGET_MINUTE` | `31` | Minute to run the daily pipeline (e.g., 15:31 for NSE close) |
+| `BACKFILL_YEARS` | `3` | Years of historical data to fetch on initial `collect` |
+
+### 4. Capital & Risk (Order Management)
+| Variable | Default | Description |
+|---|---|---|
+| `INITIAL_BALANCE` | `100000` | Virtual starting capital in ₹ |
+| `POSITION_PCT` | `0.18` | Fraction of capital to use per trade (1.0 = 100%) |
+| `KELLY_FRACTION` | `0.25` | Scaling factor for Kelly sizing (Quarter-Kelly recommended) |
+| `PORTFOLIO_MIN_POSITION_INR` | `5000` | Floor value; skip trades smaller than this |
+| `RISK_DAILY_LOSS_LIMIT` | `0.02` | Halt trading if day P&L drops 2% below start |
+| `RISK_MAX_CONCURRENT_TRADES` | `5` | Hard limit on simultaneous open positions |
+| `MTF_ENABLE` | `false` | Enable Margin Trade Funding (leverage) |
+
+### 5. AI Strategy & Entry Gates
+| Variable | Default | Description |
+|---|---|---|
+| `CONFIDENCE_GATE` | `0.50` | Min model probability to consider an entry |
+| `PRED_RETURN_GATE` | `0.005` | Min predicted return (0.005 = 0.5%) |
+| `PORTFOLIO_MIN_BUY_SCORE` | `0.45` | Min composite score (Weights + Regime) to execute |
+| `PORTFOLIO_MIN_HOLD_CONFIDENCE`| `0.45` | If confidence drops below this, exit position |
+| `PORTFOLIO_BROKERAGE_ROUNDTRIP`| `0.0015` | Expected round-trip cost hurdle |
+| `STOP_LOSS` | `-0.10` | Emergency stop-loss circuit breaker |
+| `TAKE_PROFIT` | `0.50` | Take-profit target |
+
+### 6. Simulation Realism
+| Variable | Default | Description |
+|---|---|---|
+| `SLIPPAGE` | `0.0005`| Realistic bid-ask impact per leg |
+| `BROKERAGE` | `0.0003`| Fixed brokerage rate per trade |
+| `SIM_LATENCY_MIN_MS` | `150` | Min round-trip lag (ms) to mimic API delay |
+| `REJECTION_RATE_PCT` | `3.0` | Probability of simulated order rejection |
+
+> [!IMPORTANT]
+> `CONFIDENCE_GATE` and `PRED_RETURN_GATE` in `.env` should match the values used during the training phase to ensure backtest fidelity.
 
 ---
 

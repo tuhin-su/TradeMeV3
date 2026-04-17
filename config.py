@@ -124,10 +124,6 @@ class AppConfig:
     clf_model_path: str = field(default_factory=lambda: os.getenv("CLF_MODEL_PATH", "./models/lgbm_clf.txt"))
     reg_model_path: str = field(default_factory=lambda: os.getenv("REG_MODEL_PATH", "./models/lgbm_reg.txt"))
 
-    # AI device (cpu / cuda)
-    ai_device:      str = field(default_factory=lambda: os.getenv("AI_DEVICE", "cpu"))
-    ai_tree_method: str = field(default_factory=lambda: os.getenv("AI_TREE_METHOD", "hist"))
-
 
 @dataclass(frozen=True)
 class ScheduleConfig:
@@ -145,8 +141,6 @@ class RiskConfig:
     daily_loss_limit:      float = field(default_factory=lambda: float(os.getenv("RISK_DAILY_LOSS_LIMIT", "0.02")))
     max_concurrent_trades: int   = field(default_factory=lambda: int(os.getenv("RISK_MAX_CONCURRENT_TRADES", "5")))
     per_trade_limit:       float = field(default_factory=lambda: float(os.getenv("RISK_PER_TRADE_LIMIT", "0.20")))
-    recovery_mode:         bool  = field(default_factory=lambda: _bool(os.getenv("RISK_RECOVERY_MODE"), True))
-    recovery_factor:       float = field(default_factory=lambda: float(os.getenv("RISK_RECOVERY_FACTOR", "0.5")))
 
     # Real broker intraday margin cap (Zerodha / Angel One: max 5× equity)
     # This is enforced in FakeBroker._check_buy_risk and SimulatedBroker.place_buy.
@@ -193,15 +187,6 @@ class SimulationConfig:
 
     # Realistic rejection rate for simulating partial fills / circuit breakers
     rejection_rate_pct: float = field(default_factory=lambda: float(os.getenv("SIM_REJECTION_RATE_PCT", "3.0")))
-
-    # Angel One intraday charge constants (fixed by SEBI — do not make env-configurable)
-    brokerage_intraday_flat: float = 20.0      # ₹20 per executed order
-    brokerage_intraday_pct:  float = 0.0003    # 0.03% — whichever is lower
-    stt_intraday_sell_pct:   float = 0.00025   # 0.025% on sell side only
-    nse_exchange_pct:        float = 0.0000325 # 0.00325%
-    gst_pct:                 float = 0.18      # 18% on brokerage + exchange fees
-    sebi_pct:                float = 0.0000001 # ₹10 per crore
-    stamp_duty_buy_pct:      float = 0.00003   # 0.003% on buy side only (intraday)
 
 
 @dataclass(frozen=True)
