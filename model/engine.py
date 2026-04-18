@@ -126,6 +126,7 @@ class Engine:
         pred_return_gate: float          = None,
         stop_loss:        float          = None,
         take_profit:      float          = None,
+        guardian_threshold: float         = None,
         kelly_fraction:   float          = None,
         max_position_pct: float          = None,
         window:           int            = 25,
@@ -140,6 +141,7 @@ class Engine:
         self.pred_return_gate = pred_return_gate if pred_return_gate is not None else cfg.model.pred_return_gate
         self.stop_loss        = stop_loss        if stop_loss        is not None else cfg.model.stop_loss
         self.take_profit      = take_profit      if take_profit      is not None else cfg.model.take_profit
+        self.guardian_threshold = guardian_threshold if guardian_threshold is not None else cfg.model.guardian_threshold
         self.kelly_fraction   = kelly_fraction   if kelly_fraction   is not None else cfg.model.kelly_fraction
         self.max_position_pct = max_position_pct if max_position_pct is not None else cfg.model.position_pct
 
@@ -471,8 +473,8 @@ class Engine:
     def _evaluate_gates(self, action: str, confidence: float, pred_ret: float, 
                         prob_buy: float, guardian_conf: float):
         # Strictly follow the configured gates.
-        if self.guardian_model and guardian_conf < 0.60:
-             return False, f"Guardian Veto ({guardian_conf*100:.1f}%) < 60%"
+        if self.guardian_model and guardian_conf < self.guardian_threshold:
+             return False, f"Guardian Veto ({guardian_conf*100:.1f}%) < {self.guardian_threshold*100:.0f}%"
         
         if prob_buy < self.confidence_gate:
             return False, f"p_buy({prob_buy*100:.1f}%) < gate({self.confidence_gate*100:.1f}%)"

@@ -180,6 +180,7 @@ class ModelConfig:
     take_profit:       float = field(default_factory=lambda: float(os.getenv("TAKE_PROFIT", "0.08")))
     confidence_gate:   float = field(default_factory=lambda: float(os.getenv("CONFIDENCE_GATE", "0.50")))
     pred_return_gate:  float = field(default_factory=lambda: float(os.getenv("PRED_RETURN_GATE", "0.005")))
+    guardian_threshold: float = field(default_factory=lambda: float(os.getenv("GUARDIAN_THRESHOLD", "0.35")))
     hold_bars:         int   = field(default_factory=lambda: int(os.getenv("HOLD_BARS", "60")))
     min_hold_bars:     int   = field(default_factory=lambda: int(os.getenv("MIN_HOLD_BARS", "5")))
 
