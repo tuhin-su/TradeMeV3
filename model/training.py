@@ -190,7 +190,14 @@ def run_portfolio_simulation(df_test, y_pred, y_conf, pred_ret_te):
         raw_ret = (fp - pos["entry"]) / pos["entry"]
         actual_ret = max(STOP_LOSS, min(TAKE_PROFIT, raw_ret))
         exit_px = pos["entry"] * (1 + actual_ret) * (1 - SLIPPAGE - BROKERAGE)
-        balance += pos["shares"] * (exit_px - pos["entry"])
+        pnl = pos["shares"] * (exit_px - pos["entry"])
+        balance += pnl
+        trades.append({
+            "date": df_test.loc[last_i, "datetime"], "symbol": pos_sym, "signal": "BUY",
+            "entry": pos["entry"], "exit": exit_px, "ret_pct": actual_ret * 100,
+            "pnl": pnl, "balance": balance, "confidence": pos["conf"], 
+            "pred_ret": pos["pred_ret"], "reason": "FINAL_CLOSE"
+        })
 
     total_ret = (balance - INITIAL_BALANCE) / INITIAL_BALANCE * 100
     return total_ret, np.array(equity_curve), np.array(drawdowns), pd.DataFrame(trades)
@@ -382,9 +389,13 @@ def train_model():
     sharpe = daily_ret.mean() / daily_ret.std() * np.sqrt(252) if daily_ret.std()>0 else 0
     ann_ret = (balance / INITIAL_BALANCE) ** (252 / max(len(equity_curve),1)) - 1
     calmar = ann_ret / (max_dd/100) if max_dd > 0 else np.inf
-    win_rt = (trades_df["pnl"] > 0).sum() / len(trades_df) * 100 if len(trades_df) else 0
-    pf = trades_df.loc[trades_df["pnl"]>0,"pnl"].sum() / abs(trades_df.loc[trades_df["pnl"]<=0,"pnl"].sum()) if (trades_df["pnl"]<=0).sum() else np.inf
-    avg_cf = trades_df["confidence"].mean() if len(trades_df) else 0
+    
+    if not trades_df.empty:
+        win_rt = (trades_df["pnl"] > 0).sum() / len(trades_df) * 100
+        pf = trades_df.loc[trades_df["pnl"]>0,"pnl"].sum() / abs(trades_df.loc[trades_df["pnl"]<=0,"pnl"].sum()) if (trades_df["pnl"]<=0).sum() else np.inf
+        avg_cf = trades_df["confidence"].mean()
+    else:
+        win_rt, pf, avg_cf = 0.0, np.inf, 0.0
 
     # ─── WALK-FORWARD ──────────────────────────────────────────────────────────
     print("\n[8/9] Walk-Forward validation …")

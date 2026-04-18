@@ -40,7 +40,7 @@ class Exporter:
             close_to_high, close_to_low, body_pct, range_pct,
             rsi_15m, macd_pct_15m, trend_15m,
             rsi_1h, macd_pct_1h, trend_1h,
-            trend, target, label,
+            trend, target, label, meta_label,
             vwap, price_vs_vwap, atr_14, gap, gap_pct, adx, trend_strength, future_return_5, future_return_10
         FROM features
         ORDER BY symbol, datetime

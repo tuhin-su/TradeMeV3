@@ -33,6 +33,10 @@ class FeatureGenerator:
         # ---------------- PRICE ----------------
         df["return"] = df["close"].pct_change()
         df["log_return"] = np.log(df["close"] / df["close"].shift(1))
+        
+        # 🔥 Target Engineering: Forward returns for meta-model
+        df["future_return_5"] = (df["close"].shift(-5) / df["close"]) - 1
+        df["future_return_10"] = (df["close"].shift(-10) / df["close"]) - 1
 
         # ---------------- TIME / SESSION ----------------
         df["hour"] = df["datetime"].dt.hour

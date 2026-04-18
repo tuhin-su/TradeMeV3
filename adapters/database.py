@@ -128,7 +128,7 @@ class Database:
                 body_pct DOUBLE PRECISION, range_pct DOUBLE PRECISION,
                 rsi_15m DOUBLE PRECISION, macd_pct_15m DOUBLE PRECISION, trend_15m INT,
                 rsi_1h  DOUBLE PRECISION, macd_pct_1h  DOUBLE PRECISION, trend_1h  INT,
-                trend INT, target INT, label INT,
+                trend INT, target INT, label INT, meta_label INT,
                 vwap DOUBLE PRECISION, price_vs_vwap DOUBLE PRECISION,
                 atr_14 DOUBLE PRECISION, gap DOUBLE PRECISION, gap_pct DOUBLE PRECISION,
                 adx DOUBLE PRECISION, trend_strength DOUBLE PRECISION,
@@ -138,6 +138,11 @@ class Database:
             CREATE INDEX IF NOT EXISTS idx_features_sym_dt
                 ON features(symbol, datetime DESC);
             """)
+
+            # 🛠️ Self-Healing Migration: Add columns if table was created by an older version
+            cur.execute("ALTER TABLE features ADD COLUMN IF NOT EXISTS meta_label INT;")
+            cur.execute("ALTER TABLE features ADD COLUMN IF NOT EXISTS future_return_5 DOUBLE PRECISION;")
+            cur.execute("ALTER TABLE features ADD COLUMN IF NOT EXISTS future_return_10 DOUBLE PRECISION;")
 
             # trades — every executed order persisted here
             cur.execute("""
@@ -245,7 +250,7 @@ class Database:
             "close_to_high","close_to_low","body_pct","range_pct",
             "rsi_15m","macd_pct_15m","trend_15m",
             "rsi_1h","macd_pct_1h","trend_1h",
-            "trend","target","label",
+            "trend","target","label","meta_label",
             "vwap","price_vs_vwap","atr_14","gap","gap_pct","adx","trend_strength",
             "future_return_5","future_return_10",
         ]
@@ -259,7 +264,7 @@ class Database:
             row = [symbol, timeframe, r["datetime"]]
             for c in _COLS:
                 v = r.get(c, 0)
-                row.append(None if pd.isna(v) else (int(v) if c in {"hour","day","nifty_trend","trend_15m","trend_1h","trend","target","label"} else float(v)))
+                row.append(None if pd.isna(v) else (int(v) if c in {"hour","day","nifty_trend","trend_15m","trend_1h","trend","target","label","meta_label"} else float(v)))
             records.append(tuple(row))
 
         with self.cursor() as cur:
@@ -336,6 +341,26 @@ class Database:
             )
             rows = cur.fetchall()
             return pd.DataFrame(rows) if rows else pd.DataFrame()
+
+    def has_coverage(self, symbol: str, timeframe: str, start: datetime, end: datetime) -> bool:
+        """Checks if there's enough data for this range in the DB already."""
+        try:
+            with self.cursor() as cur:
+                # Normalize start/end for timezone if possible
+                s = start.astimezone(cur.connection.info.timezone) if hasattr(start, 'astimezone') else start
+                e = end.astimezone(cur.connection.info.timezone) if hasattr(end, 'astimezone') else end
+                
+                cur.execute(
+                    "SELECT COUNT(*) FROM candles WHERE symbol=%s AND timeframe=%s AND datetime BETWEEN %s AND %s;",
+                    (symbol, timeframe, s, e),
+                )
+                count = cur.fetchone()[0]
+                
+                # Heuristic: If we have ANY candies in this specific range, we assume coverage exists.
+                # This is safe for 'down -v' fresh starts because the count will be 0.
+                return count > 0
+        except Exception:
+            return False
 
     def health_check(self) -> bool:
         try:

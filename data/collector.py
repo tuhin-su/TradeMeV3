@@ -129,7 +129,12 @@ class DataCollector:
                     if "date" in df.columns and "datetime" not in df.columns:
                         df.rename(columns={"date": "datetime"}, inplace=True)
                         
-                    df.to_csv(cache_file, index=False)
+                    # 🛡️ Resilience: Skip cache write if host permissions are broken
+                    try:
+                        df.to_csv(cache_file, index=False)
+                    except (PermissionError, OSError) as e:
+                        self.logger.warning(f"⚠️ Cache write skipped (Permission Denied): {e}")
+                    
                     break
                 except Exception as e:
                     self.logger.error(f"Attempt {attempt+1} failed ({symbol}): {e}")
@@ -146,14 +151,17 @@ class DataCollector:
         
         days_ago = (datetime.now() - start_dt).days
         
-        # 1. Calculate provider limit
-        if days_ago <= 59:   limit = "5M"
+        # 1. Calculate provider limit (YFinance: 5m < 60d, 1h < 730d)
+        if days_ago <= 60:   limit = "5M"
         elif days_ago <= 725: limit = "1H"
         else:                limit = "1D"
         
         # 2. Cap by user target
         order = ["1D", "1H", "5M"]
-        target_idx = order.index(target.upper())
+        target_norm = target.upper()
+        if target_norm == "HYBRID": target_norm = "5M" # Hybrid defaults to max density
+        
+        target_idx = order.index(target_norm)
         limit_idx  = order.index(limit)
         
         return order[min(target_idx, limit_idx)].lower()
@@ -161,22 +169,30 @@ class DataCollector:
     def process_symbol(self, symbol, period=None, start=None, end=None):
         # 🚀 Institutional Upgrade: Adaptive Density
         target_res = config.app.backfill_resolution
+        db_symbol = symbol.replace(".NS", "")
         
+        # 1. Resolve Interval and Date Bounds
         if start:
             interval = self._get_best_interval(start, target=target_res)
+            s_dt, e_dt = start, (end or datetime.now())
         elif period:
             days = 0
             if "d" in period: days = int(period.replace("d", ""))
             elif "y" in period: days = int(period.replace("y", "")) * 365
-            
-            # Start from 'days' ago
-            start_dt = datetime.now() - timedelta(days=days)
-            interval = self._get_best_interval(start_dt, target=target_res)
+            s_dt = datetime.now() - timedelta(days=days)
+            e_dt = datetime.now()
+            interval = self._get_best_interval(s_dt, target=target_res)
         else:
             interval = target_res.lower()
-        
-        df_main = self.fetch_history(symbol, period=period, interval=interval, start=start, end=end)
-        
+            s_dt, e_dt = None, None
+
+        # 2. 🔥 Strict Skip: If DB already has data for this range, SKIP EVERYTHING
+        if s_dt and e_dt:
+            if self.db.has_coverage(db_symbol, interval, s_dt, e_dt):
+                self.logger.info(f"⏭️  Already covered in DB: {db_symbol} ({interval}). Skipping processing.")
+                return None
+
+        # 3. Proceed only if missing
         df_main = self.fetch_history(symbol, period=period, interval=interval, start=start, end=end)
 
         if df_main is None or df_main.empty: return None
