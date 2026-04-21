@@ -143,7 +143,7 @@ class PortfolioAI:
         self.min_hold_conf    = cfg.portfolio.min_hold_confidence
         
         # Guardian Threshold (Hard Veto)
-        self.guardian_threshold = 0.60
+        self.guardian_threshold = cfg.model.guardian_threshold
 
         # Per-symbol state
         self._sell_streak:  Dict[str, int] = {}
@@ -559,6 +559,11 @@ class PortfolioAI:
 
         if avg_nifty >= cfg.portfolio.bull_nifty_threshold and avg_adx >= cfg.portfolio.bull_adx_min and bull_breadth >= 0.4:
             return "BULL"
+        
+        # Breadth-based BULL fallback: if >40% stocks BUY + trending, allow trades even without Nifty data
+        if bull_breadth >= 0.4 and avg_adx >= cfg.portfolio.bull_adx_min:
+            return "BULL"
+
         if avg_nifty <= cfg.portfolio.bear_nifty_threshold or bear_breadth >= 0.5:
             return "BEAR"
         return "NEUTRAL"
